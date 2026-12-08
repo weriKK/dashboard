@@ -18,8 +18,8 @@ if [ -z "$1" ]; then
   exit 1
 fi
 
-if [ -z "$DASHBOARD_HMAC_SECRET" ]; then
-  echo "Error: DASHBOARD_HMAC_SECRET env var is required on host before deploying"
+if [ -z "$DASHBOARD_ADMIN_PASSWORD" ]; then
+  echo "Error: DASHBOARD_ADMIN_PASSWORD env var is required on host before deploying"
   exit 1
 fi
 
@@ -67,7 +67,7 @@ services:
     ports:
       - "8080:8080"
     environment:
-      - DASHBOARD_HMAC_SECRET=${DASHBOARD_HMAC_SECRET}
+      - DASHBOARD_ADMIN_PASSWORD=${DASHBOARD_ADMIN_PASSWORD}
       - DASHBOARD_VERSION=${DASHBOARD_VERSION}
     volumes:
       - "$(pwd)/config.yaml:/home/config.yaml:ro"

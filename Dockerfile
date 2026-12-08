@@ -1,10 +1,10 @@
-FROM golang:1.25 AS builder
+FROM golang:1.27-alpine AS builder
 
 WORKDIR /build
 COPY . /build/
 
 RUN go mod download
-RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -o /build/out/dashboard-backend .
+RUN CGO_ENABLED=0 GOOS=linux go build -o /build/out/dashboard-backend .
 
 
 
