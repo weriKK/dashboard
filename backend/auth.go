@@ -1,0 +1,776 @@
+package backend
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/go-webauthn/webauthn/protocol"
+	"github.com/go-webauthn/webauthn/webauthn"
+	_ "modernc.org/sqlite"
+)
+
+// ============================================================================
+// Session & passkey authentication.
+//
+// Replaces the old HMAC request-signing scheme:
+//   - POST /api/auth/login  sets an HttpOnly session cookie
+//   - WebAuthn passkeys can be enrolled (from an authenticated session) and
+//     used to log in without a password
+//   - /api/admin/* and /api/feedback require a valid session
+//
+// The admin password is read from the DASHBOARD_ADMIN_PASSWORD environment
+// variable. If it is unset, password login is disabled (fail-closed); enrolled
+// passkeys still work.
+//
+// Session policy: 12h idle, 7d absolute (30d when "remember me" is ticked).
+// Login attempts are rate-limited to 3/min per /8 IPv4 CIDR.
+// ============================================================================
+
+const (
+	sessionCookieName = "dashboard_session"
+	sessionIdleTTL    = 12 * time.Hour
+	sessionAbsTTL     = 7 * 24 * time.Hour
+	sessionRememberTTL = 30 * 24 * time.Hour
+	challengeTTL      = 5 * time.Minute
+)
+
+var (
+	authDB        *sql.DB
+	webauthnSvc   *webauthn.WebAuthn
+	adminUserID   []byte
+	chalMu        sync.Mutex
+	webauthnChals = map[string]challengeEntry{}
+)
+
+type challengeEntry struct {
+	session  webauthn.SessionData
+	createdAt time.Time
+}
+
+// InitAuth opens the auth database and prepares the WebAuthn service.
+func InitAuth(dbPath string) error {
+	var err error
+	authDB, err = sql.Open("sqlite", dbPath)
+	if err != nil {
+		return fmt.Errorf("failed to open auth database: %w", err)
+	}
+	if _, err := authDB.Exec("PRAGMA journal_mode=WAL"); err != nil {
+		return fmt.Errorf("failed to set WAL mode: %w", err)
+	}
+
+	schema := `
+		CREATE TABLE IF NOT EXISTS auth_sessions (
+			token_hash TEXT PRIMARY KEY,
+			created_at  DATETIME NOT NULL,
+			last_seen   DATETIME NOT NULL,
+			expires_at  DATETIME NOT NULL,
+			remembered  INTEGER NOT NULL DEFAULT 0,
+			user_agent  TEXT NOT NULL DEFAULT '',
+			ip          TEXT NOT NULL DEFAULT ''
+		);
+		CREATE TABLE IF NOT EXISTS auth_credentials (
+			id         INTEGER PRIMARY KEY AUTOINCREMENT,
+			cred_id    TEXT NOT NULL UNIQUE,
+			cred_json  TEXT NOT NULL,
+			name       TEXT NOT NULL DEFAULT '',
+			created_at DATETIME NOT NULL
+		);
+		CREATE TABLE IF NOT EXISTS auth_meta (
+			key   TEXT PRIMARY KEY,
+			value TEXT NOT NULL
+		);
+	`
+	if _, err := authDB.Exec(schema); err != nil {
+		return fmt.Errorf("failed to create auth tables: %w", err)
+	}
+
+	// Stable user handle for the single admin account.
+	var hexID string
+	if err := authDB.QueryRow(`SELECT value FROM auth_meta WHERE key='admin_user_id'`).Scan(&hexID); err == nil {
+		adminUserID, err = hex.DecodeString(hexID)
+		if err != nil {
+			return fmt.Errorf("corrupt admin user id: %w", err)
+		}
+	} else if err == sql.ErrNoRows {
+		buf := make([]byte, 16)
+		if _, err := rand.Read(buf); err != nil {
+			return err
+		}
+		adminUserID = buf
+		if _, err := authDB.Exec(`INSERT INTO auth_meta (key, value) VALUES ('admin_user_id', ?)`, hex.EncodeToString(buf)); err != nil {
+			return err
+		}
+	} else {
+		return err
+	}
+
+	// Base config; per-request RPID/origin options override these so the same
+	// server works on localhost and behind a production domain.
+	webauthnSvc, err = webauthn.New(&webauthn.Config{
+		RPDisplayName: "Personal Dashboard",
+		RPID:          "localhost",
+		RPOrigins:     []string{"http://localhost:8080"},
+	})
+	if err != nil {
+		return fmt.Errorf("failed to initialize webauthn: %w", err)
+	}
+
+	pruneExpiredSessions()
+	log.Println("Auth store initialized:", dbPath)
+	return nil
+}
+
+func CloseAuth() {
+	if authDB != nil {
+		authDB.Close()
+	}
+}
+
+// ============================================================================
+// WebAuthn user (single admin account)
+// ============================================================================
+
+type adminUser struct {
+	creds []webauthn.Credential
+}
+
+func (u *adminUser) WebAuthnID() []byte          { return adminUserID }
+func (u *adminUser) WebAuthnName() string        { return "admin" }
+func (u *adminUser) WebAuthnDisplayName() string { return "Dashboard Admin" }
+func (u *adminUser) WebAuthnCredentials() []webauthn.Credential { return u.creds }
+
+func loadAdminUser() (*adminUser, error) {
+	rows, err := authDB.Query(`SELECT cred_json FROM auth_credentials ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	user := &adminUser{}
+	for rows.Next() {
+		var credJSON string
+		if err := rows.Scan(&credJSON); err != nil {
+			return nil, err
+		}
+		var cred webauthn.Credential
+		if err := json.Unmarshal([]byte(credJSON), &cred); err != nil {
+			log.Printf("Warning: skipping unreadable passkey record: %v", err)
+			continue
+		}
+		user.creds = append(user.creds, cred)
+	}
+	return user, rows.Err()
+}
+
+func saveCredential(cred *webauthn.Credential, name string) error {
+	credJSON, err := json.Marshal(cred)
+	if err != nil {
+		return err
+	}
+	_, err = authDB.Exec(
+		`INSERT INTO auth_credentials (cred_id, cred_json, name, created_at) VALUES (?, ?, ?, ?)`,
+		hex.EncodeToString(cred.ID), string(credJSON), name, time.Now(),
+	)
+	return err
+}
+
+func updateCredential(cred *webauthn.Credential) {
+	credJSON, err := json.Marshal(cred)
+	if err != nil {
+		return
+	}
+	authDB.Exec(`UPDATE auth_credentials SET cred_json=? WHERE cred_id=?`,
+		string(credJSON), hex.EncodeToString(cred.ID))
+}
+
+func deleteCredential(idHex string) error {
+	_, err := authDB.Exec(`DELETE FROM auth_credentials WHERE cred_id=?`, idHex)
+	return err
+}
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+func adminPasswordConfigured() bool {
+	return os.Getenv("DASHBOARD_ADMIN_PASSWORD") != ""
+}
+
+func hasPasskeys() bool {
+	var n int
+	authDB.QueryRow(`SELECT COUNT(*) FROM auth_credentials`).Scan(&n)
+	return n > 0
+}
+
+// isHTTPS reports whether the request arrived over TLS (directly or via proxy).
+func isHTTPS(r *http.Request) bool {
+	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
+
+// rpInfo derives the WebAuthn relying party ID and origin for a request.
+func rpInfo(r *http.Request) (rpid string, origin string) {
+	host := r.Host
+	hostname := host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		hostname = h
+	}
+	scheme := "http"
+	if isHTTPS(r) {
+		scheme = "https"
+	}
+	return hostname, scheme + "://" + host
+}
+
+// cidrKey groups clients by /8 IPv4 block for login rate limiting.
+func cidrKey(clientIP string) string {
+	// X-Forwarded-For may be a list; take the first entry.
+	if i := strings.Index(clientIP, ","); i >= 0 {
+		clientIP = strings.TrimSpace(clientIP[:i])
+	}
+	if i := strings.LastIndex(clientIP, ":"); i >= 0 && !strings.Contains(clientIP, ".") {
+		clientIP = clientIP[:i] // strip IPv6 port if present
+	}
+	ip := net.ParseIP(clientIP)
+	if ip == nil {
+		return "unknown"
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return fmt.Sprintf("%d.0.0.0/8", v4[0])
+	}
+	return ip.String()
+}
+
+func consumeChallenge(id string) (webauthn.SessionData, bool) {
+	chalMu.Lock()
+	defer chalMu.Unlock()
+	e, ok := webauthnChals[id]
+	delete(webauthnChals, id)
+	if !ok || time.Since(e.createdAt) > challengeTTL {
+		return webauthn.SessionData{}, false
+	}
+	return e.session, true
+}
+
+func writeAuthJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v)
+}
+
+// ============================================================================
+// Sessions
+// ============================================================================
+
+type authSession struct {
+	tokenHash  string
+	created    time.Time
+	lastSeen   time.Time
+	expiresAt  time.Time
+	remembered bool
+	userAgent  string
+	ip         string
+}
+
+func sessionTokenHash(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+func createSession(w http.ResponseWriter, r *http.Request, remember bool) error {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return err
+	}
+	token := hex.EncodeToString(buf)
+	now := time.Now()
+	ttl := sessionAbsTTL
+	if remember {
+		ttl = sessionRememberTTL
+	}
+
+	_, err := authDB.Exec(
+		`INSERT INTO auth_sessions (token_hash, created_at, last_seen, expires_at, remembered, user_agent, ip)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		sessionTokenHash(token), now, now, now.Add(ttl), boolToInt(remember),
+		truncate(r.UserAgent(), 200), truncate(GetClientIP(r), 100),
+	)
+	if err != nil {
+		return err
+	}
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    token,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   isHTTPS(r),
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   int(ttl.Seconds()),
+	})
+	pruneExpiredSessions()
+	return nil
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func truncate(s string, n int) string {
+	if len(s) > n {
+		return s[:n]
+	}
+	return s
+}
+
+func sessionFromRequest(r *http.Request) *authSession {
+	cookie, err := r.Cookie(sessionCookieName)
+	if err != nil || cookie.Value == "" {
+		return nil
+	}
+	tokenHash := sessionTokenHash(cookie.Value)
+
+	var s authSession
+	var remembered int
+	err = authDB.QueryRow(
+		`SELECT token_hash, created_at, last_seen, expires_at, remembered, user_agent, ip
+		 FROM auth_sessions WHERE token_hash=?`, tokenHash,
+	).Scan(&s.tokenHash, &s.created, &s.lastSeen, &s.expiresAt, &remembered, &s.userAgent, &s.ip)
+	if err != nil {
+		return nil
+	}
+	s.remembered = remembered == 1
+
+	now := time.Now()
+	if now.After(s.expiresAt) || now.After(s.lastSeen.Add(sessionIdleTTL)) {
+		authDB.Exec(`DELETE FROM auth_sessions WHERE token_hash=?`, tokenHash)
+		return nil
+	}
+
+	authDB.Exec(`UPDATE auth_sessions SET last_seen=? WHERE token_hash=?`, now, tokenHash)
+	s.lastSeen = now
+	return &s
+}
+
+func pruneExpiredSessions() {
+	cutoff := time.Now().Add(-sessionRememberTTL)
+	authDB.Exec(`DELETE FROM auth_sessions WHERE expires_at < ? OR last_seen < ?`,
+		cutoff, time.Now().Add(-sessionIdleTTL))
+}
+
+// RequireSession rejects requests without a valid session cookie.
+func RequireSession(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if sessionFromRequest(r) == nil {
+			writeAuthJSON(w, http.StatusUnauthorized, map[string]string{
+				"error": "authentication required",
+			})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// ============================================================================
+// HTTP handlers
+// ============================================================================
+
+// HandleAuthLogin authenticates with the admin password and sets a session
+// cookie. Rate limited to 3 attempts/min per /8 CIDR.
+func HandleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !rateLimiter.IsAllowedInWindow("login:"+cidrKey(GetClientIP(r)), 3, time.Minute) {
+		writeAuthJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many attempts"})
+		return
+	}
+
+	var req struct {
+		Password string `json:"password"`
+		Remember bool   `json:"remember"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+		writeAuthJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request"})
+		return
+	}
+
+	expected := os.Getenv("DASHBOARD_ADMIN_PASSWORD")
+	if expected == "" || subtle.ConstantTimeCompare([]byte(req.Password), []byte(expected)) != 1 {
+		log.Printf("WARNING: failed admin login from %s", GetClientIP(r))
+		writeAuthJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid credentials"})
+		return
+	}
+
+	if err := createSession(w, r, req.Remember); err != nil {
+		log.Printf("Failed to create session: %v", err)
+		writeAuthJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	writeAuthJSON(w, http.StatusOK, map[string]any{"status": "authenticated"})
+}
+
+// HandleAuthLogout destroys the current session and clears the cookie.
+func HandleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if cookie, err := r.Cookie(sessionCookieName); err == nil {
+		authDB.Exec(`DELETE FROM auth_sessions WHERE token_hash=?`, sessionTokenHash(cookie.Value))
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   isHTTPS(r),
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   -1,
+	})
+	writeAuthJSON(w, http.StatusOK, map[string]string{"status": "logged out"})
+}
+
+// HandleAuthSession reports whether the caller has a valid session.
+func HandleAuthSession(w http.ResponseWriter, r *http.Request) {
+	authenticated := sessionFromRequest(r) != nil
+	hasPasskeys := false
+	authDB.QueryRow(`SELECT COUNT(*) FROM auth_credentials`).Scan(&hasPasskeys)
+	writeAuthJSON(w, http.StatusOK, map[string]any{
+		"authenticated": authenticated,
+		"hasPasskeys":   hasPasskeys,
+	})
+}
+
+// HandleAdminSessions lists active sessions (GET) or revokes one (DELETE).
+func HandleAdminSessions(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		listSessions(w, r)
+	case http.MethodDelete:
+		var req struct {
+			ID string `json:"id"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil || req.ID == "" {
+			writeAuthJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request"})
+			return
+		}
+		authDB.Exec(`DELETE FROM auth_sessions WHERE token_hash=?`, req.ID)
+		writeAuthJSON(w, http.StatusOK, map[string]string{"status": "revoked"})
+	default:
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func listSessions(w http.ResponseWriter, r *http.Request) {
+	current := sessionFromRequest(r)
+
+	rows, err := authDB.Query(
+		`SELECT token_hash, created_at, last_seen, expires_at, remembered, user_agent, ip
+		 FROM auth_sessions ORDER BY last_seen DESC`)
+	if err != nil {
+		writeAuthJSON(w, http.StatusInternalServerError, map[string]string{"error": "query failed"})
+		return
+	}
+	defer rows.Close()
+
+	type sessionInfo struct {
+		ID         string `json:"id"`
+		Created    string `json:"created"`
+		LastSeen   string `json:"lastSeen"`
+		ExpiresAt  string `json:"expiresAt"`
+		Remembered bool   `json:"remembered"`
+		UserAgent  string `json:"userAgent"`
+		IP         string `json:"ip"`
+		Current    bool   `json:"current"`
+	}
+	sessions := []sessionInfo{}
+	for rows.Next() {
+		var s sessionInfo
+		var remembered int
+		var created, lastSeen, expiresAt time.Time
+		if err := rows.Scan(&s.ID, &created, &lastSeen, &expiresAt, &remembered, &s.UserAgent, &s.IP); err != nil {
+			continue
+		}
+		s.Remembered = remembered == 1
+		s.Created = created.Format(time.RFC3339)
+		s.LastSeen = lastSeen.Format(time.RFC3339)
+		s.ExpiresAt = expiresAt.Format(time.RFC3339)
+		s.Current = current != nil && current.tokenHash == s.ID
+		sessions = append(sessions, s)
+	}
+	writeAuthJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
+}
+
+// HandleAdminPasskeys lists enrolled passkeys (GET) or removes one (DELETE).
+func HandleAdminPasskeys(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		listPasskeys(w)
+	case http.MethodDelete:
+		var req struct {
+			ID string `json:"id"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil || req.ID == "" {
+			writeAuthJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request"})
+			return
+		}
+		if err := deleteCredential(req.ID); err != nil {
+			writeAuthJSON(w, http.StatusInternalServerError, map[string]string{"error": "delete failed"})
+			return
+		}
+		writeAuthJSON(w, http.StatusOK, map[string]string{"status": "removed"})
+	default:
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func listPasskeys(w http.ResponseWriter) {
+	rows, err := authDB.Query(`SELECT cred_id, name, created_at FROM auth_credentials ORDER BY id`)
+	if err != nil {
+		writeAuthJSON(w, http.StatusInternalServerError, map[string]string{"error": "query failed"})
+		return
+	}
+	defer rows.Close()
+
+	type passkeyInfo struct {
+		ID        string `json:"id"`
+		Name      string `json:"name"`
+		CreatedAt string `json:"createdAt"`
+	}
+	passkeys := []passkeyInfo{}
+	for rows.Next() {
+		var p passkeyInfo
+		var created time.Time
+		if err := rows.Scan(&p.ID, &p.Name, &created); err != nil {
+			continue
+		}
+		p.CreatedAt = created.Format(time.RFC3339)
+		passkeys = append(passkeys, p)
+	}
+	writeAuthJSON(w, http.StatusOK, map[string]any{"passkeys": passkeys})
+}
+
+// ============================================================================
+// WebAuthn handlers
+// ============================================================================
+
+// HandlePasskeyRegisterBegin starts passkey enrollment (session required).
+func HandlePasskeyRegisterBegin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	user, err := loadAdminUser()
+	if err != nil {
+		writeAuthJSON(w, http.StatusInternalServerError, map[string]string{"error": "user load failed"})
+		return
+	}
+	rpid, origin := rpInfo(r)
+
+	options, session, err := webauthnSvc.BeginRegistration(user,
+		webauthn.WithRegistrationRelyingPartyID(rpid),
+		webauthn.WithRegistrationOrigin(origin),
+		webauthn.WithResidentKeyRequirement(protocol.ResidentKeyRequirementRequired),
+		webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
+			ResidentKey:      protocol.ResidentKeyRequirementRequired,
+			UserVerification: protocol.VerificationRequired,
+		}),
+	)
+	if err != nil {
+		log.Printf("Passkey register begin failed: %v", err)
+		writeAuthJSON(w, http.StatusInternalServerError, map[string]string{"error": "registration failed"})
+		return
+	}
+
+	chalMu.Lock()
+	buf := make([]byte, 16)
+	rand.Read(buf)
+	challengeID := hex.EncodeToString(buf)
+	webauthnChals[challengeID] = challengeEntry{session: *session, createdAt: time.Now()}
+	chalMu.Unlock()
+
+	writeAuthJSON(w, http.StatusOK, map[string]any{
+		"challengeId": challengeID,
+		"publicKey":   options,
+	})
+}
+
+// HandlePasskeyRegisterFinish completes passkey enrollment (session required).
+func HandlePasskeyRegisterFinish(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		ChallengeID string          `json:"challengeId"`
+		Credential  json.RawMessage `json:"credential"`
+		Name        string          `json:"name"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
+		writeAuthJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request"})
+		return
+	}
+	session, ok := consumeChallenge(req.ChallengeID)
+	if !ok {
+		writeAuthJSON(w, http.StatusBadRequest, map[string]string{"error": "challenge expired or unknown"})
+		return
+	}
+
+	user, err := loadAdminUser()
+	if err != nil {
+		writeAuthJSON(w, http.StatusInternalServerError, map[string]string{"error": "user load failed"})
+		return
+	}
+
+	finishReq := &http.Request{
+		Method: http.MethodPost,
+		Body:   io.NopCloser(bytes.NewReader(req.Credential)),
+	}
+	cred, err := webauthnSvc.FinishRegistration(user, session, finishReq)
+	if err != nil {
+		log.Printf("Passkey register finish failed: %v", err)
+		writeAuthJSON(w, http.StatusBadRequest, map[string]string{"error": "registration rejected"})
+		return
+	}
+
+	name := truncate(strings.TrimSpace(req.Name), 64)
+	if name == "" {
+		name = "Passkey " + time.Now().Format("2006-01-02 15:04")
+	}
+	if err := saveCredential(cred, name); err != nil {
+		writeAuthJSON(w, http.StatusInternalServerError, map[string]string{"error": "save failed"})
+		return
+	}
+	log.Printf("Passkey enrolled: %s from %s", name, GetClientIP(r))
+	writeAuthJSON(w, http.StatusOK, map[string]any{"status": "enrolled", "name": name})
+}
+
+// HandlePasskeyLoginBegin starts a passkey login (discoverable).
+func HandlePasskeyLoginBegin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !rateLimiter.IsAllowedInWindow("login:"+cidrKey(GetClientIP(r)), 3, time.Minute) {
+		writeAuthJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many attempts"})
+		return
+	}
+
+	rpid, origin := rpInfo(r)
+	options, session, err := webauthnSvc.BeginDiscoverableLogin(
+		webauthn.WithLoginRelyingPartyID(rpid),
+		webauthn.WithLoginOrigin(origin),
+		webauthn.WithUserVerification(protocol.VerificationRequired),
+	)
+	if err != nil {
+		log.Printf("Passkey login begin failed: %v", err)
+		writeAuthJSON(w, http.StatusInternalServerError, map[string]string{"error": "login failed"})
+		return
+	}
+
+	chalMu.Lock()
+	buf := make([]byte, 16)
+	rand.Read(buf)
+	challengeID := hex.EncodeToString(buf)
+	webauthnChals[challengeID] = challengeEntry{session: *session, createdAt: time.Now()}
+	chalMu.Unlock()
+
+	writeAuthJSON(w, http.StatusOK, map[string]any{
+		"challengeId": challengeID,
+		"publicKey":   options,
+	})
+}
+
+// HandlePasskeyLoginFinish verifies an assertion and sets a session cookie.
+func HandlePasskeyLoginFinish(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !rateLimiter.IsAllowedInWindow("login:"+cidrKey(GetClientIP(r)), 3, time.Minute) {
+		writeAuthJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many attempts"})
+		return
+	}
+
+	var req struct {
+		ChallengeID string          `json:"challengeId"`
+		Credential  json.RawMessage `json:"credential"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
+		writeAuthJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request"})
+		return
+	}
+	session, ok := consumeChallenge(req.ChallengeID)
+	if !ok {
+		writeAuthJSON(w, http.StatusBadRequest, map[string]string{"error": "challenge expired or unknown"})
+		return
+	}
+
+	lookup := func(rawID, userHandle []byte) (webauthn.User, error) {
+		user, err := loadAdminUser()
+		if err != nil {
+			return nil, err
+		}
+		idHex := hex.EncodeToString(rawID)
+		for _, c := range user.creds {
+			if hex.EncodeToString(c.ID) == idHex {
+				return user, nil
+			}
+		}
+		return nil, fmt.Errorf("unknown credential")
+	}
+
+	finishReq := &http.Request{
+		Method: http.MethodPost,
+		Body:   io.NopCloser(bytes.NewReader(req.Credential)),
+	}
+	_, cred, err := webauthnSvc.FinishPasskeyLogin(lookup, session, finishReq)
+	if err != nil {
+		log.Printf("WARNING: failed passkey login from %s: %v", GetClientIP(r), err)
+		writeAuthJSON(w, http.StatusUnauthorized, map[string]string{"error": "passkey rejected"})
+		return
+	}
+	updateCredential(cred) // persist updated signature counter
+
+	if err := createSession(w, r, false); err != nil {
+		writeAuthJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	writeAuthJSON(w, http.StatusOK, map[string]any{"status": "authenticated"})
+}
+
+// ============================================================================
+// Click feedback gate
+// ============================================================================
+
+// FeedbackGate allows click reports only from authenticated sessions.
+// Unsigned reports are silently accepted (200) but not persisted, with a
+// warning log so probing is visible.
+func FeedbackGate(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if sessionFromRequest(r) == nil {
+			log.Printf("WARNING: unsigned click report ignored from %s", GetClientIP(r))
+			writeAuthJSON(w, http.StatusOK, map[string]string{"status": "ignored"})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}

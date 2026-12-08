@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"sort"
 	"sync"
 	"time"
 
@@ -58,9 +59,25 @@ func createTables() error {
 	return err
 }
 
-// SaveClickEvent persists a single click event and updates token weights
+// clickDedupWindow suppresses repeated weight updates for the same item
+// clicked within this window (impatient double-clicks, re-reports).
+const clickDedupWindow = 24 * time.Hour
+
+// SaveClickEvent persists a single click event and updates token weights.
+// The event is always recorded, but weights are only updated the first time
+// an item is clicked within clickDedupWindow to prevent one misclick from
+// being amplified into a strong (mis)signal.
 func SaveClickEvent(feedback ClickFeedback) error {
-	_, err := db.Exec(
+	var recentClicks int
+	err := db.QueryRow(
+		`SELECT COUNT(*) FROM click_events WHERE item_key = ? AND clicked_at > ?`,
+		feedback.ItemKey, time.Now().Add(-clickDedupWindow),
+	).Scan(&recentClicks)
+	if err != nil {
+		return fmt.Errorf("failed to check click dedup: %w", err)
+	}
+
+	_, err = db.Exec(
 		`INSERT INTO click_events (item_key, title, link, source, category, clicked_at)
 		 VALUES (?, ?, ?, ?, ?, ?)`,
 		feedback.ItemKey, feedback.ItemTitle, feedback.ItemLink,
@@ -68,6 +85,11 @@ func SaveClickEvent(feedback ClickFeedback) error {
 	)
 	if err != nil {
 		return fmt.Errorf("failed to save click event: %w", err)
+	}
+
+	if recentClicks > 0 {
+		log.Printf("Click event recorded but weights not updated (duplicate within 24h): %s", feedback.ItemTitle)
+		return nil
 	}
 
 	tokens := Tokenize(feedback.ItemTitle)
@@ -198,6 +220,70 @@ func PruneOldEvents(retentionDays int) error {
 	if deleted > 0 {
 		log.Printf("Pruned %d click events older than %d days", deleted, retentionDays)
 	}
+	return nil
+}
+
+// CountClickEvents returns the total number of stored click events
+func CountClickEvents() (int64, error) {
+	var count int64
+	err := db.QueryRow("SELECT COUNT(*) FROM click_events").Scan(&count)
+	return count, err
+}
+
+// RecentClickEvents returns the most recent click events, newest first
+func RecentClickEvents(limit int) ([]AdminClickEvent, error) {
+	rows, err := db.Query(
+		`SELECT id, title, source, category, clicked_at FROM click_events
+		 ORDER BY clicked_at DESC, id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	events := []AdminClickEvent{}
+	for rows.Next() {
+		var e AdminClickEvent
+		var clickedAt time.Time
+		if err := rows.Scan(&e.ID, &e.Title, &e.Source, &e.Category, &clickedAt); err != nil {
+			return nil, err
+		}
+		e.ClickedAt = clickedAt.UTC().Format(time.RFC3339)
+		events = append(events, e)
+	}
+	return events, rows.Err()
+}
+
+// TopTokens returns the highest-weighted tokens, descending by weight.
+// Caller must hold TokenWeightMu (at least read lock).
+func TopTokens(n int) []AdminTokenWeight {
+	type tw struct {
+		token  string
+		weight float64
+	}
+	all := make([]tw, 0, len(TokenWeights))
+	for token, weight := range TokenWeights {
+		all = append(all, tw{token, weight})
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].weight > all[j].weight })
+	if len(all) > n {
+		all = all[:n]
+	}
+	result := make([]AdminTokenWeight, 0, len(all))
+	for _, t := range all {
+		result = append(result, AdminTokenWeight{Token: t.token, Weight: t.weight})
+	}
+	return result
+}
+
+// ResetTokenWeights deletes all token weights from the DB and clears memory
+func ResetTokenWeights() error {
+	TokenWeightMu.Lock()
+	defer TokenWeightMu.Unlock()
+
+	if _, err := db.Exec("DELETE FROM token_weights"); err != nil {
+		return fmt.Errorf("failed to clear token weights: %w", err)
+	}
+	TokenWeights = make(map[string]float64)
 	return nil
 }
 

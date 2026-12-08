@@ -15,13 +15,51 @@
   <button id="settingsGear" title="Settings" aria-label="Settings">⚙</button>
 
   <div id="settingsPanel">
-    <label for="hmacInput">HMAC Secret</label>
-    <input type="password" id="hmacInput" placeholder="Paste secret here" spellcheck="false">
+    <div id="authLoggedOut">
+      <label for="authPasswordInput">Admin password</label>
+      <div class="auth-password-row">
+        <input type="password" id="authPasswordInput" placeholder="Password" autocomplete="current-password">
+        <button type="button" id="togglePasswordBtn" class="auth-eye-btn" title="Show password" aria-label="Show password">&#128065;</button>
+      </div>
+      <label class="auth-remember"><input type="checkbox" id="authRememberInput" checked> Remember me</label>
+      <div class="settings-actions">
+        <button id="passkeyLoginBtn" hidden>&#128273; Passkey</button>
+        <button id="loginBtn">Sign in</button>
+      </div>
+    </div>
+    <div id="authLoggedIn" hidden>
+      <div class="auth-status-line">&#10003; Signed in as admin</div>
+      <button id="openAdminBtn" class="admin-open-btn">&#128736; Open Admin Console</button>
+      <div class="settings-actions">
+        <button id="logoutBtn">Sign out</button>
+      </div>
+    </div>
     <div id="settingsStatus"></div>
     <div class="settings-actions">
-      <button id="saveBtnSettings">Save</button>
-      <button id="clearBtnSettings">Clear</button>
       <button id="closeBtnSettings">Close</button>
+    </div>
+  </div>
+
+  <div id="adminOverlay" class="admin-overlay" hidden>
+    <div class="admin-modal" role="dialog" aria-modal="true" aria-label="Admin Console">
+      <div class="admin-header">
+        <div class="admin-title">&#128736; Admin Console <span id="adminVersion" class="admin-version"></span></div>
+        <div class="admin-header-actions">
+          <span id="adminLastUpdated" class="admin-last-updated"></span>
+          <button id="adminRefreshBtn" title="Reload admin data">&#10227; Refresh</button>
+          <button id="adminCloseBtn" title="Close (Esc)">&#10005; Close</button>
+        </div>
+      </div>
+      <div class="admin-tabs">
+        <button class="admin-tab active" data-tab="overview">Overview</button>
+        <button class="admin-tab" data-tab="feeds">Feeds</button>
+        <button class="admin-tab" data-tab="ml">ML &amp; Data</button>
+        <button class="admin-tab" data-tab="security">Security</button>
+      </div>
+      <div id="adminStatus" class="admin-status"></div>
+      <div id="adminBody" class="admin-body">
+        <div class="admin-loading">Loading admin data...</div>
+      </div>
     </div>
   </div>
 

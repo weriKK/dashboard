@@ -27,6 +27,9 @@ type FeedSource struct {
 	Name string `yaml:"name"`
 	URL  string `yaml:"url"`
 	Site string `yaml:"siteUrl" json:"siteUrl"`
+	// Disabled marks a feed as temporarily paused: it stays in the config,
+	// but is neither fetched by the backend nor shown on the dashboard.
+	Disabled bool `yaml:"disabled,omitempty"`
 }
 
 type RefreshConfig struct {
@@ -93,6 +96,11 @@ type FeedCacheEntry struct {
 	LastFetch    time.Time
 	NextRefresh  time.Time
 	Interval     time.Duration
+
+	// LastError holds the most recent fetch error message (empty when healthy)
+	LastError string
+	// ConsecutiveErrors counts fetch failures since the last successful fetch
+	ConsecutiveErrors int
 }
 
 // Global state
@@ -100,5 +108,8 @@ var (
 	FeedCache   map[string]*FeedCacheEntry
 	FeedCacheMu sync.RWMutex
 	Cfg         Config
-	AppVersion  string
+	// CfgMu guards Cfg against concurrent admin mutations (copy-on-write).
+	// Lock ordering: always acquire CfgMu before FeedCacheMu.
+	CfgMu      sync.RWMutex
+	AppVersion string
 )

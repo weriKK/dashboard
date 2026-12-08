@@ -39,15 +39,21 @@ func GetClientIP(r *http.Request) string {
 // IsAllowed checks if IP is within rate limit
 // Returns true if request is allowed, false if rate limited
 func (rl *RateLimiter) IsAllowed(ip string, requestsPerMinute int) bool {
+	return rl.IsAllowedInWindow(ip, requestsPerMinute, 2*time.Minute)
+}
+
+// IsAllowedInWindow checks if a key is within a rate limit measured over an
+// explicit sliding window. Returns true if the request is allowed.
+func (rl *RateLimiter) IsAllowedInWindow(key string, limit int, window time.Duration) bool {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
 	now := time.Now()
-	client, exists := rl.clients[ip]
+	client, exists := rl.clients[key]
 
-	// Clean up old entries (older than 2 minutes)
+	// Clean up entries outside the window
 	if exists {
-		cutoff := now.Add(-2 * time.Minute)
+		cutoff := now.Add(-window)
 		validRequests := []time.Time{}
 		for _, req := range client.requests {
 			if req.After(cutoff) {
@@ -59,7 +65,7 @@ func (rl *RateLimiter) IsAllowed(ip string, requestsPerMinute int) bool {
 
 	// Create new entry if doesn't exist
 	if !exists {
-		rl.clients[ip] = &ClientRateLimit{
+		rl.clients[key] = &ClientRateLimit{
 			requests:  []time.Time{now},
 			lastCheck: now,
 		}
@@ -67,7 +73,7 @@ func (rl *RateLimiter) IsAllowed(ip string, requestsPerMinute int) bool {
 	}
 
 	// Check if within limit
-	if len(client.requests) < requestsPerMinute {
+	if len(client.requests) < limit {
 		client.requests = append(client.requests, now)
 		return true
 	}

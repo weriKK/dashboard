@@ -38,6 +38,15 @@ func isRedditFeedURL(rawURL string) bool {
 func FetchFeed(ctx context.Context, source FeedSource, category string) (*FeedCacheEntry, error) {
 	cacheKey := fmt.Sprintf("%s:%s", category, source.Name)
 	entry := FeedCache[cacheKey]
+	if entry == nil {
+		// Defensive: callers must hold FeedCacheMu; create the entry if missing
+		entry = &FeedCacheEntry{
+			Items:       []*FeedItem{},
+			NextRefresh: time.Now(),
+			Interval:    time.Duration(Cfg.Refresh.IntervalMinutes) * time.Minute,
+		}
+		FeedCache[cacheKey] = entry
+	}
 	client := defaultFeedClient
 	if isRedditFeedURL(source.URL) {
 		client = redditFeedClient
@@ -153,6 +162,8 @@ func FetchFeed(ctx context.Context, source FeedSource, category string) (*FeedCa
 			entry.Items = items
 			entry.LastFetch = time.Now()
 			entry.NextRefresh = time.Now().Add(entry.Interval)
+			entry.LastError = ""
+			entry.ConsecutiveErrors = 0
 			lastErr = nil
 		}()
 
@@ -170,6 +181,11 @@ func FetchFeed(ctx context.Context, source FeedSource, category string) (*FeedCa
 		entry.NextRefresh = time.Now().Add(entry.Interval)
 	}
 
+	if lastErr != nil {
+		entry.LastError = lastErr.Error()
+		entry.ConsecutiveErrors++
+	}
+
 	return entry, lastErr
 }
 
@@ -184,20 +200,40 @@ func RefreshFeedsWorker(ctx context.Context) {
 			return
 		case <-ticker.C:
 			now := time.Now()
-			for _, category := range Cfg.Feeds {
+			// Snapshot under RLock; mutations replace slices copy-on-write
+			CfgMu.RLock()
+			categories := append([]FeedCategory(nil), Cfg.Feeds...)
+			CfgMu.RUnlock()
+			for _, category := range categories {
 				for _, source := range category.Sources {
+					if source.Disabled {
+						continue
+					}
 					cacheKey := fmt.Sprintf("%s:%s", category.Category, source.Name)
-					entry := FeedCache[cacheKey]
 
-					if now.After(entry.NextRefresh) {
+					FeedCacheMu.Lock()
+					entry := FeedCache[cacheKey]
+					if entry == nil {
+						// Entry was removed (e.g. feed paused/deleted via admin
+						// before this snapshot); recreate it defensively.
+						entry = &FeedCacheEntry{
+							Items:       []*FeedItem{},
+							NextRefresh: now,
+							Interval:    time.Duration(Cfg.Refresh.IntervalMinutes) * time.Minute,
+						}
+						FeedCache[cacheKey] = entry
+					}
+					due := now.After(entry.NextRefresh)
+					FeedCacheMu.Unlock()
+
+					if due {
 						log.Printf("Refreshing feed: %s:%s", category.Category, source.Name)
 						FeedCacheMu.Lock()
 						_, err := FetchFeed(ctx, source, category.Category)
+						FeedCacheMu.Unlock()
 						if err != nil {
 							log.Printf("Error fetching %s: %v", source.Name, err)
 						}
-						FeedCache[cacheKey] = entry
-						FeedCacheMu.Unlock()
 					}
 				}
 			}
@@ -212,8 +248,15 @@ func GetAllFeeds() []FeedGroup {
 
 	var result []FeedGroup
 
-	for _, category := range Cfg.Feeds {
+	CfgMu.RLock()
+	categories := append([]FeedCategory(nil), Cfg.Feeds...)
+	CfgMu.RUnlock()
+
+	for _, category := range categories {
 		for _, source := range category.Sources {
+			if source.Disabled {
+				continue // paused feeds are hidden from the dashboard
+			}
 			cacheKey := fmt.Sprintf("%s:%s", category.Category, source.Name)
 			group := FeedGroup{Source: source.Name, Category: category.Category, Color: category.Color, SiteURL: source.Site, Items: []FeedItem{}}
 
