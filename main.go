@@ -153,8 +153,10 @@ func main() {
 	addr := fmt.Sprintf(":%d", backend.Cfg.Server.Port)
 	log.Printf("Starting server on %s", addr)
 	srv := &http.Server{
-		Addr:              addr,
-		Handler:           mux,
+		Addr: addr,
+		// Security headers wrap the entire mux so every response
+		// (API, frontend, 404s, errors) carries them.
+		Handler:           backend.SecurityHeadersMiddleware(mux),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 

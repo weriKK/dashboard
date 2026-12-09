@@ -425,7 +425,7 @@
         errorOverlay.innerHTML = `
           <div class="error-overlay-header">
             <div class="error-overlay-title">⚠️ Failed to refresh dashboard</div>
-            <button class="error-overlay-close" onclick="this.parentElement.parentElement.remove()">×</button>
+            <button class="error-overlay-close">×</button>
           </div>
           <div class="error-overlay-content">
             <strong>${error.message}</strong><br/>
@@ -438,6 +438,9 @@
             ` : ''}
           </div>
         `;
+        // CSP-safe close button binding (inline onclick is blocked by script-src 'self')
+        errorOverlay.querySelector('.error-overlay-close')
+          .addEventListener('click', () => errorOverlay.remove());
         document.body.appendChild(errorOverlay);
         
         // Auto-dismiss after 10 seconds if there's cached data
