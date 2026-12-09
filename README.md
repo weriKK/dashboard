@@ -50,6 +50,18 @@ host:
 Local development uses the `Makefile`: `make` / `make build` builds the image,
 `make run` runs it detached on port 8080.
 
+### Backups
+
+`data/auth.db` holds passkeys + sessions — losing it means every user must
+re-enroll. `data/ml_preferences.db` holds click/ML data (nice-to-have). The
+image ships no `sqlite3` CLI, so the safe backup is a file copy with the
+container stopped (host layout from `deploy.sh`: `data/` sits next to
+`deploy.sh` and is bind-mounted into the container):
+
+```
+docker stop dashboard-backend && cp -a data data.bak-$(date +%F) && docker start dashboard-backend
+```
+
 ### TODO list and future ideas
 
 - api composition
