@@ -262,7 +262,6 @@ func GetAllFeeds() []FeedGroup {
 
 			if entry, ok := FeedCache[cacheKey]; ok {
 				for _, item := range entry.Items {
-					item.Score = 0 // Will be scored later if needed
 					group.Items = append(group.Items, *item)
 				}
 			}

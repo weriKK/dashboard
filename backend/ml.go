@@ -8,27 +8,8 @@ import (
 	"unicode"
 )
 
-func ScoreItem(item *FeedItem) float64 {
-	return tokenAffinityScore(Tokenize(item.Title))
-}
-
-// tokenAffinityScore computes the dot product between an item's tokens and
-// the user's learned token preference weights. Higher means more relevant
-// to what the user has clicked before.
-func tokenAffinityScore(words []string) float64 {
-	TokenWeightMu.RLock()
-	defer TokenWeightMu.RUnlock()
-
-	score := 0.0
-	for _, w := range words {
-		if weight, ok := TokenWeights[w]; ok {
-			score += weight
-		}
-	}
-	return score
-}
-
-// normalizedAffinityScore is tokenAffinityScore with document-frequency
+// normalizedAffinityScore computes the dot product between an item's tokens
+// and the user's learned token preference weights, with document-frequency
 // damping: tokens that appear in many recent titles ("update", "new", ...)
 // carry little information, so their contribution is divided by
 // 1 + sqrt(docFreq). Tokens absent from the cache (df == 0) keep full weight.

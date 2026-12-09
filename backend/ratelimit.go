@@ -103,12 +103,6 @@ func MaxBodySizeMiddleware(handler http.Handler, maxBytes int64) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 
-		err := r.ParseForm()
-		if err != nil {
-			http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
-			return
-		}
-
 		handler.ServeHTTP(w, r)
 	})
 }

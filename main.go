@@ -146,13 +146,11 @@ func main() {
 
 	// Serve frontend
 	mux.HandleFunc("/", backend.HandleFrontend)
-	// Apply CORS middleware
-	handler := backend.CORSMiddleware(mux)
 
 	// Start server
 	addr := fmt.Sprintf(":%d", backend.Cfg.Server.Port)
 	log.Printf("Starting server on %s", addr)
-	if err := http.ListenAndServe(addr, handler); err != nil {
+	if err := http.ListenAndServe(addr, mux); err != nil {
 		log.Fatalf("Server error: %v", err)
 	}
 }

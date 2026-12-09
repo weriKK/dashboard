@@ -346,7 +346,7 @@ func sessionTokenHash(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func createSession(w http.ResponseWriter, r *http.Request, remember bool) error {
+func createSession(w http.ResponseWriter, r *http.Request) error {
 	buf := make([]byte, 32)
 	if _, err := rand.Read(buf); err != nil {
 		return err
@@ -354,14 +354,11 @@ func createSession(w http.ResponseWriter, r *http.Request, remember bool) error 
 	token := hex.EncodeToString(buf)
 	now := time.Now()
 	ttl := sessionAbsTTL
-	if remember {
-		ttl = sessionRememberTTL
-	}
 
 	_, err := authDB.Exec(
 		`INSERT INTO auth_sessions (token_hash, created_at, last_seen, expires_at, remembered, user_agent, ip)
 		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		sessionTokenHash(token), now, now, now.Add(ttl), boolToInt(remember),
+		sessionTokenHash(token), now, now, now.Add(ttl), 0,
 		truncate(r.UserAgent(), 200), truncate(GetClientIP(r), 100),
 	)
 	if err != nil {
@@ -379,13 +376,6 @@ func createSession(w http.ResponseWriter, r *http.Request, remember bool) error 
 	})
 	pruneExpiredSessions()
 	return nil
-}
-
-func boolToInt(b bool) int {
-	if b {
-		return 1
-	}
-	return 0
 }
 
 func truncate(s string, n int) string {
@@ -471,11 +461,9 @@ func HandleAuthLogout(w http.ResponseWriter, r *http.Request) {
 // HandleAuthSession reports whether the caller has a valid session.
 func HandleAuthSession(w http.ResponseWriter, r *http.Request) {
 	authenticated := sessionFromRequest(r) != nil
-	hasPasskeys := false
-	authDB.QueryRow(`SELECT COUNT(*) FROM auth_credentials`).Scan(&hasPasskeys)
 	writeAuthJSON(w, http.StatusOK, map[string]any{
 		"authenticated": authenticated,
-		"hasPasskeys":   hasPasskeys,
+		"hasPasskeys":   hasPasskeys(),
 	})
 }
 
@@ -742,7 +730,7 @@ func HandleEnrollFinish(w http.ResponseWriter, r *http.Request) {
 	}
 
 	log.Printf("Passkey enrolled via token: %s from %s", name, GetClientIP(r))
-	if err := createSession(w, r, false); err != nil {
+	if err := createSession(w, r); err != nil {
 		writeAuthJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
 	}
@@ -886,7 +874,7 @@ func HandlePasskeyLoginFinish(w http.ResponseWriter, r *http.Request) {
 	}
 	updateCredential(cred) // persist updated signature counter
 
-	if err := createSession(w, r, false); err != nil {
+	if err := createSession(w, r); err != nil {
 		writeAuthJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
 	}

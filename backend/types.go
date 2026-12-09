@@ -59,8 +59,6 @@ type FeedItem struct {
 	Category    string    `json:"category"`
 	Description string    `json:"description"`
 	GUID        string    `json:"guid"`
-	Score       float64   `json:"score"`
-	Age         string    `json:"age"`
 }
 
 // FeedGroup represents a single feed source and its items
