@@ -3,7 +3,6 @@ package backend
 import (
 	"fmt"
 	"os"
-	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -41,12 +40,7 @@ func InitFeedCache() {
 	FeedCache = make(map[string]*FeedCacheEntry)
 	for _, category := range Cfg.Feeds {
 		for _, source := range category.Sources {
-			cacheKey := fmt.Sprintf("%s:%s", category.Category, source.Name)
-			FeedCache[cacheKey] = &FeedCacheEntry{
-				Items:       []*FeedItem{},
-				NextRefresh: time.Now(),
-				Interval:    time.Duration(Cfg.Refresh.IntervalMinutes) * time.Minute,
-			}
+			FeedCache[feedCacheKey(category.Category, source.Name)] = newCacheEntry()
 		}
 	}
 }

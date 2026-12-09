@@ -89,14 +89,7 @@ func main() {
 			if source.Disabled {
 				continue
 			}
-			go func(cat string, src backend.FeedSource) {
-				backend.FeedCacheMu.Lock()
-				_, err := backend.FetchFeed(context.Background(), src, cat)
-				if err != nil {
-					log.Printf("Error fetching %s: %v", src.Name, err)
-				}
-				backend.FeedCacheMu.Unlock()
-			}(category.Category, source)
+			backend.FetchFeedAsync(category.Category, source, fmt.Sprintf("Error fetching %s", source.Name))
 		}
 	}
 

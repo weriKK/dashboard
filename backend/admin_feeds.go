@@ -1,17 +1,48 @@
 package backend
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 )
 
 // ===== Admin feed management (add / edit / remove feed sources) =====
+
+// findCategoryIdx returns the index of the category with the given name, or
+// -1 if none matches. Callers must hold CfgMu (read or write lock).
+func findCategoryIdx(name string) int {
+	for i, c := range Cfg.Feeds {
+		if c.Category == name {
+			return i
+		}
+	}
+	return -1
+}
+
+// mutateCategory applies fn to the category at idx using copy-on-write: a
+// fresh slice is copied, mutated, and assigned, so lock-free readers that
+// snapshot Cfg.Feeds (without CfgMu) never observe partial updates. Callers
+// must hold CfgMu's write lock (lock order: CfgMu before FeedCacheMu).
+func mutateCategory(idx int, fn func(*FeedCategory)) {
+	categories := append([]FeedCategory(nil), Cfg.Feeds...)
+	fn(&categories[idx])
+	Cfg.Feeds = categories
+}
+
+// persistConfigOr500 saves the config to disk; on failure it logs and writes
+// the 500 response itself, returning false so the caller can return early.
+// Callers must hold CfgMu (SaveConfigFile marshals the whole config).
+func persistConfigOr500(w http.ResponseWriter, action string) bool {
+	if err := SaveConfigFile(); err != nil {
+		log.Printf("Admin: failed to persist config after feed %s: %v", action, err)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return false
+	}
+	return true
+}
 
 type AdminFeedSaveRequest struct {
 	Category string `json:"category"`
@@ -62,13 +93,7 @@ func HandleAdminFeedSave(w http.ResponseWriter, r *http.Request) {
 	CfgMu.Lock()
 	defer CfgMu.Unlock()
 
-	catIdx := -1
-	for i, c := range Cfg.Feeds {
-		if c.Category == req.Category {
-			catIdx = i
-			break
-		}
-	}
+	catIdx := findCategoryIdx(req.Category)
 
 	editing := req.OldName != ""
 	if editing && catIdx == -1 {
@@ -88,7 +113,7 @@ func HandleAdminFeedSave(w http.ResponseWriter, r *http.Request) {
 
 	oldCacheKey := ""
 	if editing {
-		oldCacheKey = fmt.Sprintf("%s:%s", req.Category, req.OldName)
+		oldCacheKey = feedCacheKey(req.Category, req.OldName)
 	}
 
 	newSource := FeedSource{Name: req.Name, URL: req.URL, Site: req.SiteURL}
@@ -126,42 +151,27 @@ func HandleAdminFeedSave(w http.ResponseWriter, r *http.Request) {
 		} else {
 			sources = append(sources, newSource)
 		}
-		categories := append([]FeedCategory(nil), Cfg.Feeds...)
-		categories[catIdx].Sources = sources
-		Cfg.Feeds = categories
+		mutateCategory(catIdx, func(c *FeedCategory) { c.Sources = sources })
 	}
 
 	// Persist config
-	if err := SaveConfigFile(); err != nil {
-		log.Printf("Admin: failed to persist config after feed save: %v", err)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+	if !persistConfigOr500(w, "save") {
 		return
 	}
 
 	// Update the live cache
-	newCacheKey := fmt.Sprintf("%s:%s", req.Category, req.Name)
+	newCacheKey := feedCacheKey(req.Category, req.Name)
 	FeedCacheMu.Lock()
 	if oldCacheKey != "" && oldCacheKey != newCacheKey {
 		delete(FeedCache, oldCacheKey)
 	}
 	if _, exists := FeedCache[newCacheKey]; !exists {
-		FeedCache[newCacheKey] = &FeedCacheEntry{
-			Items:       []*FeedItem{},
-			NextRefresh: time.Now(),
-			Interval:    time.Duration(Cfg.Refresh.IntervalMinutes) * time.Minute,
-		}
+		FeedCache[newCacheKey] = newCacheEntry()
 	}
 	FeedCacheMu.Unlock()
 
 	// Fetch immediately so the feed shows up without waiting for the worker tick
-	go func() {
-		FeedCacheMu.Lock()
-		_, err := FetchFeed(context.Background(), newSource, req.Category)
-		FeedCacheMu.Unlock()
-		if err != nil {
-			log.Printf("Admin: initial fetch failed for %s: %v", req.Name, err)
-		}
-	}()
+	FetchFeedAsync(req.Category, newSource, fmt.Sprintf("Admin: initial fetch failed for %s", req.Name))
 
 	action := "added"
 	if editing {
@@ -192,13 +202,7 @@ func HandleAdminFeedDelete(w http.ResponseWriter, r *http.Request) {
 	CfgMu.Lock()
 	defer CfgMu.Unlock()
 
-	catIdx := -1
-	for i, c := range Cfg.Feeds {
-		if c.Category == req.Category {
-			catIdx = i
-			break
-		}
-	}
+	catIdx := findCategoryIdx(req.Category)
 	if catIdx == -1 {
 		http.Error(w, fmt.Sprintf("category %q not found", req.Category), http.StatusNotFound)
 		return
@@ -220,17 +224,13 @@ func HandleAdminFeedDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	categories := append([]FeedCategory(nil), Cfg.Feeds...)
-	categories[catIdx].Sources = filtered
-	Cfg.Feeds = categories
+	mutateCategory(catIdx, func(c *FeedCategory) { c.Sources = filtered })
 
-	if err := SaveConfigFile(); err != nil {
-		log.Printf("Admin: failed to persist config after feed delete: %v", err)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+	if !persistConfigOr500(w, "delete") {
 		return
 	}
 
-	cacheKey := fmt.Sprintf("%s:%s", req.Category, req.Name)
+	cacheKey := feedCacheKey(req.Category, req.Name)
 	FeedCacheMu.Lock()
 	delete(FeedCache, cacheKey)
 	FeedCacheMu.Unlock()
@@ -267,13 +267,7 @@ func HandleAdminFeedToggle(w http.ResponseWriter, r *http.Request) {
 	CfgMu.Lock()
 	defer CfgMu.Unlock()
 
-	catIdx := -1
-	for i, c := range Cfg.Feeds {
-		if c.Category == req.Category {
-			catIdx = i
-			break
-		}
-	}
+	catIdx := findCategoryIdx(req.Category)
 	if catIdx == -1 {
 		http.Error(w, fmt.Sprintf("category %q not found", req.Category), http.StatusNotFound)
 		return
@@ -296,17 +290,13 @@ func HandleAdminFeedToggle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	categories := append([]FeedCategory(nil), Cfg.Feeds...)
-	categories[catIdx].Sources = sources
-	Cfg.Feeds = categories
+	mutateCategory(catIdx, func(c *FeedCategory) { c.Sources = sources })
 
-	if err := SaveConfigFile(); err != nil {
-		log.Printf("Admin: failed to persist config after feed toggle: %v", err)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+	if !persistConfigOr500(w, "toggle") {
 		return
 	}
 
-	cacheKey := fmt.Sprintf("%s:%s", req.Category, req.Name)
+	cacheKey := feedCacheKey(req.Category, req.Name)
 	if req.Disabled {
 		// Drop cached items immediately so stale content can't linger in memory
 		FeedCacheMu.Lock()
@@ -316,22 +306,11 @@ func HandleAdminFeedToggle(w http.ResponseWriter, r *http.Request) {
 		// Resumed: make sure a cache entry exists and fetch right away
 		FeedCacheMu.Lock()
 		if _, exists := FeedCache[cacheKey]; !exists {
-			FeedCache[cacheKey] = &FeedCacheEntry{
-				Items:       []*FeedItem{},
-				NextRefresh: time.Now(),
-				Interval:    time.Duration(Cfg.Refresh.IntervalMinutes) * time.Minute,
-			}
+			FeedCache[cacheKey] = newCacheEntry()
 		}
 		FeedCacheMu.Unlock()
 
-		go func() {
-			FeedCacheMu.Lock()
-			_, err := FetchFeed(context.Background(), toggled, req.Category)
-			FeedCacheMu.Unlock()
-			if err != nil {
-				log.Printf("Admin: fetch after resume failed for %s: %v", req.Name, err)
-			}
-		}()
+		FetchFeedAsync(req.Category, toggled, fmt.Sprintf("Admin: fetch after resume failed for %s", req.Name))
 	}
 
 	state := "paused"

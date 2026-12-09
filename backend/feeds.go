@@ -34,17 +34,44 @@ func isRedditFeedURL(rawURL string) bool {
 	return strings.HasSuffix(strings.ToLower(parsed.Hostname()), "reddit.com")
 }
 
+// feedCacheKey builds the FeedCache map key for a source. The order is
+// always (category, source name).
+func feedCacheKey(category, source string) string {
+	return fmt.Sprintf("%s:%s", category, source)
+}
+
+// newCacheEntry creates an empty cache entry with the default refresh
+// interval. Callers must hold FeedCacheMu when inserting it into FeedCache.
+func newCacheEntry() *FeedCacheEntry {
+	return &FeedCacheEntry{
+		Items:       []*FeedItem{},
+		NextRefresh: time.Now(),
+		Interval:    time.Duration(Cfg.Refresh.IntervalMinutes) * time.Minute,
+	}
+}
+
+// FetchFeedAsync fetches a single feed in a background goroutine; the fetch
+// runs under FeedCacheMu, so callers must not hold it. failMsg is the
+// pre-formatted message prefix logged when the fetch fails (the error is
+// appended as ": %v"), preserving the distinct log wording per call site.
+func FetchFeedAsync(category string, source FeedSource, failMsg string) {
+	go func() {
+		FeedCacheMu.Lock()
+		_, err := FetchFeed(context.Background(), source, category)
+		FeedCacheMu.Unlock()
+		if err != nil {
+			log.Printf("%s: %v", failMsg, err)
+		}
+	}()
+}
+
 // FetchFeed retrieves and parses an RSS feed with conditional request headers and retries
 func FetchFeed(ctx context.Context, source FeedSource, category string) (*FeedCacheEntry, error) {
-	cacheKey := fmt.Sprintf("%s:%s", category, source.Name)
+	cacheKey := feedCacheKey(category, source.Name)
 	entry := FeedCache[cacheKey]
 	if entry == nil {
 		// Defensive: callers must hold FeedCacheMu; create the entry if missing
-		entry = &FeedCacheEntry{
-			Items:       []*FeedItem{},
-			NextRefresh: time.Now(),
-			Interval:    time.Duration(Cfg.Refresh.IntervalMinutes) * time.Minute,
-		}
+		entry = newCacheEntry()
 		FeedCache[cacheKey] = entry
 	}
 	client := defaultFeedClient
@@ -205,18 +232,14 @@ func RefreshFeedsWorker(ctx context.Context) {
 					if source.Disabled {
 						continue
 					}
-					cacheKey := fmt.Sprintf("%s:%s", category.Category, source.Name)
+					cacheKey := feedCacheKey(category.Category, source.Name)
 
 					FeedCacheMu.Lock()
 					entry := FeedCache[cacheKey]
 					if entry == nil {
 						// Entry was removed (e.g. feed paused/deleted via admin
 						// before this snapshot); recreate it defensively.
-						entry = &FeedCacheEntry{
-							Items:       []*FeedItem{},
-							NextRefresh: now,
-							Interval:    time.Duration(Cfg.Refresh.IntervalMinutes) * time.Minute,
-						}
+						entry = newCacheEntry()
 						FeedCache[cacheKey] = entry
 					}
 					due := now.After(entry.NextRefresh)
@@ -253,7 +276,7 @@ func GetAllFeeds() []FeedGroup {
 			if source.Disabled {
 				continue // paused feeds are hidden from the dashboard
 			}
-			cacheKey := fmt.Sprintf("%s:%s", category.Category, source.Name)
+			cacheKey := feedCacheKey(category.Category, source.Name)
 			group := FeedGroup{Source: source.Name, Category: category.Category, Color: category.Color, SiteURL: source.Site, Items: []FeedItem{}}
 
 			if entry, ok := FeedCache[cacheKey]; ok {

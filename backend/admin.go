@@ -1,7 +1,6 @@
 package backend
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -121,7 +120,7 @@ func getAdminFeedInfos() []AdminFeedInfo {
 	infos := make([]AdminFeedInfo, 0)
 	for _, category := range categories {
 		for _, source := range category.Sources {
-			cacheKey := fmt.Sprintf("%s:%s", category.Category, source.Name)
+			cacheKey := feedCacheKey(category.Category, source.Name)
 			info := AdminFeedInfo{
 				Category: category.Category,
 				Color:    category.Color,
@@ -213,16 +212,7 @@ func HandleAdminRefresh(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			refreshed++
-			src := source
-			cat := category.Category
-			go func() {
-				FeedCacheMu.Lock()
-				_, err := FetchFeed(context.Background(), src, cat)
-				FeedCacheMu.Unlock()
-				if err != nil {
-					log.Printf("Admin refresh failed for %s: %v", src.Name, err)
-				}
-			}()
+			FetchFeedAsync(category.Category, source, fmt.Sprintf("Admin refresh failed for %s", source.Name))
 		}
 	}
 
