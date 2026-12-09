@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mmcdole/gofeed"
@@ -41,7 +42,8 @@ func feedCacheKey(category, source string) string {
 }
 
 // newCacheEntry creates an empty cache entry with the default refresh
-// interval. Callers must hold FeedCacheMu when inserting it into FeedCache.
+// interval. Callers must hold FeedCacheMu when inserting it into FeedCache
+// (use storeCacheEntry).
 func newCacheEntry() *FeedCacheEntry {
 	return &FeedCacheEntry{
 		Items:       []*FeedItem{},
@@ -50,30 +52,80 @@ func newCacheEntry() *FeedCacheEntry {
 	}
 }
 
+// getFeedFetchMu returns the per-feed fetch mutex for cacheKey, creating it
+// on first use. Holding it serializes fetches of one feed only; it must be
+// acquired after CfgMu (if held) and never while holding FeedCacheMu.
+func getFeedFetchMu(cacheKey string) *sync.Mutex {
+	FeedCacheMu.Lock()
+	defer FeedCacheMu.Unlock()
+	if feedFetchMu == nil {
+		feedFetchMu = make(map[string]*sync.Mutex)
+	}
+	mu, ok := feedFetchMu[cacheKey]
+	if !ok {
+		mu = &sync.Mutex{}
+		feedFetchMu[cacheKey] = mu
+	}
+	return mu
+}
+
+// storeCacheEntry publishes a fully built entry by swapping the map pointer
+// under the short-held FeedCacheMu. Readers grab the pointer and then read
+// entry fields lock-free; entries are never mutated in place after publish.
+func storeCacheEntry(cacheKey string, entry *FeedCacheEntry) {
+	FeedCacheMu.Lock()
+	FeedCache[cacheKey] = entry
+	FeedCacheMu.Unlock()
+}
+
+// getOrCreateCacheEntry returns the entry for cacheKey, defensively creating
+// it when it is missing (e.g. the feed was paused/deleted via admin between
+// a config snapshot and this lookup).
+func getOrCreateCacheEntry(cacheKey string) *FeedCacheEntry {
+	FeedCacheMu.RLock()
+	entry := FeedCache[cacheKey]
+	FeedCacheMu.RUnlock()
+	if entry == nil {
+		entry = newCacheEntry()
+		storeCacheEntry(cacheKey, entry)
+	}
+	return entry
+}
+
 // FetchFeedAsync fetches a single feed in a background goroutine; the fetch
-// runs under FeedCacheMu, so callers must not hold it. failMsg is the
-// pre-formatted message prefix logged when the fetch fails (the error is
+// runs under the feed's own feedFetchMu entry lock, so a slow feed blocks
+// only its own re-fetches, not other feeds or dashboard reads. failMsg is
+// the pre-formatted message prefix logged when the fetch fails (the error is
 // appended as ": %v"), preserving the distinct log wording per call site.
 func FetchFeedAsync(category string, source FeedSource, failMsg string) {
 	go func() {
-		FeedCacheMu.Lock()
+		fetchMu := getFeedFetchMu(feedCacheKey(category, source.Name))
+		fetchMu.Lock()
 		_, err := FetchFeed(context.Background(), source, category)
-		FeedCacheMu.Unlock()
+		fetchMu.Unlock()
 		if err != nil {
 			log.Printf("%s: %v", failMsg, err)
 		}
 	}()
 }
 
-// FetchFeed retrieves and parses an RSS feed with conditional request headers and retries
+// FetchFeed retrieves and parses an RSS feed with conditional request
+// headers and retries. The caller must hold the feed's per-feed fetch mutex
+// (getFeedFetchMu(cacheKey)) so concurrent fetches of the SAME feed
+// serialize; different feeds fetch concurrently.
+//
+// Concurrency model: pointer swap. FeedCache entries are immutable once
+// published — this function copies the current entry, mutates only the copy
+// across retries, and publishes it by swapping the map pointer under the
+// short-held FeedCacheMu. Readers (GetAllFeeds, getAdminFeedInfos) grab the
+// pointer under FeedCacheMu and read fields without further locking, because
+// nothing ever mutates a published entry in place (which also keeps ETag,
+// LastModified, NextRefresh, and Items race-free for readers).
 func FetchFeed(ctx context.Context, source FeedSource, category string) (*FeedCacheEntry, error) {
 	cacheKey := feedCacheKey(category, source.Name)
-	entry := FeedCache[cacheKey]
-	if entry == nil {
-		// Defensive: callers must hold FeedCacheMu; create the entry if missing
-		entry = newCacheEntry()
-		FeedCache[cacheKey] = entry
-	}
+	entry := getOrCreateCacheEntry(cacheKey)
+	// Work on a private copy; the published entry is never mutated in place.
+	work := *entry
 	client := defaultFeedClient
 	if isRedditFeedURL(source.URL) {
 		client = redditFeedClient
@@ -85,15 +137,16 @@ func FetchFeed(ctx context.Context, source FeedSource, category string) (*FeedCa
 	for attempt := 0; attempt < len(backoffs); attempt++ {
 		req, err := http.NewRequestWithContext(ctx, "GET", source.URL, nil)
 		if err != nil {
-			return entry, err
+			storeCacheEntry(cacheKey, &work)
+			return &work, err
 		}
 
 		// Add conditional request headers for bandwidth efficiency
-		if entry.ETag != "" {
-			req.Header.Set("If-None-Match", entry.ETag)
+		if work.ETag != "" {
+			req.Header.Set("If-None-Match", work.ETag)
 		}
-		if entry.LastModified != "" {
-			req.Header.Set("If-Modified-Since", entry.LastModified)
+		if work.LastModified != "" {
+			req.Header.Set("If-Modified-Since", work.LastModified)
 		}
 
 		// Browser-like user agent to reduce blocks
@@ -108,7 +161,8 @@ func FetchFeed(ctx context.Context, source FeedSource, category string) (*FeedCa
 				time.Sleep(backoffs[attempt])
 				continue
 			}
-			return entry, lastErr
+			storeCacheEntry(cacheKey, &work)
+			return &work, lastErr
 		}
 
 		// Ensure body closed per attempt
@@ -117,13 +171,13 @@ func FetchFeed(ctx context.Context, source FeedSource, category string) (*FeedCa
 
 			// Handle 304 Not Modified
 			if resp.StatusCode == http.StatusNotModified {
-				newInterval := time.Duration(float64(entry.Interval) * Cfg.Refresh.NotModifiedBackoffMultiplier)
+				newInterval := time.Duration(float64(work.Interval) * Cfg.Refresh.NotModifiedBackoffMultiplier)
 				maxInterval := time.Duration(Cfg.Refresh.MaxIntervalMinutes) * time.Minute
 				if newInterval > maxInterval {
 					newInterval = maxInterval
 				}
-				entry.Interval = newInterval
-				entry.NextRefresh = time.Now().Add(newInterval)
+				work.Interval = newInterval
+				work.NextRefresh = time.Now().Add(newInterval)
 				lastErr = nil
 				return
 			}
@@ -135,14 +189,14 @@ func FetchFeed(ctx context.Context, source FeedSource, category string) (*FeedCa
 			}
 
 			// Reset to default interval on successful fetch
-			entry.Interval = time.Duration(Cfg.Refresh.IntervalMinutes) * time.Minute
+			work.Interval = time.Duration(Cfg.Refresh.IntervalMinutes) * time.Minute
 
 			// Update cache headers
 			if etag := resp.Header.Get("ETag"); etag != "" {
-				entry.ETag = etag
+				work.ETag = etag
 			}
 			if lastMod := resp.Header.Get("Last-Modified"); lastMod != "" {
-				entry.LastModified = lastMod
+				work.LastModified = lastMod
 			}
 
 			// Parse feed with gofeed (handles RSS, Atom, and other formats)
@@ -182,16 +236,17 @@ func FetchFeed(ctx context.Context, source FeedSource, category string) (*FeedCa
 				return items[i].PublishedAt.After(items[j].PublishedAt)
 			})
 
-			entry.Items = items
-			entry.LastFetch = time.Now()
-			entry.NextRefresh = time.Now().Add(entry.Interval)
-			entry.LastError = ""
-			entry.ConsecutiveErrors = 0
+			work.Items = items
+			work.LastFetch = time.Now()
+			work.NextRefresh = time.Now().Add(work.Interval)
+			work.LastError = ""
+			work.ConsecutiveErrors = 0
 			lastErr = nil
 		}()
 
 		if lastErr == nil {
-			return entry, nil
+			storeCacheEntry(cacheKey, &work)
+			return &work, nil
 		}
 
 		if attempt < len(backoffs)-1 {
@@ -200,16 +255,17 @@ func FetchFeed(ctx context.Context, source FeedSource, category string) (*FeedCa
 	}
 
 	// If we exhausted retries, push next refresh back slightly and return last error
-	if entry.NextRefresh.Before(time.Now().Add(entry.Interval)) {
-		entry.NextRefresh = time.Now().Add(entry.Interval)
+	if work.NextRefresh.Before(time.Now().Add(work.Interval)) {
+		work.NextRefresh = time.Now().Add(work.Interval)
 	}
 
 	if lastErr != nil {
-		entry.LastError = lastErr.Error()
-		entry.ConsecutiveErrors++
+		work.LastError = lastErr.Error()
+		work.ConsecutiveErrors++
 	}
 
-	return entry, lastErr
+	storeCacheEntry(cacheKey, &work)
+	return &work, lastErr
 }
 
 // RefreshFeedsWorker continuously refreshes feeds according to their schedule
@@ -234,25 +290,22 @@ func RefreshFeedsWorker(ctx context.Context) {
 					}
 					cacheKey := feedCacheKey(category.Category, source.Name)
 
-					FeedCacheMu.Lock()
-					entry := FeedCache[cacheKey]
-					if entry == nil {
-						// Entry was removed (e.g. feed paused/deleted via admin
-						// before this snapshot); recreate it defensively.
-						entry = newCacheEntry()
-						FeedCache[cacheKey] = entry
-					}
+					// Serialize only this feed's fetch; other feeds and readers
+					// are unaffected while it runs.
+					fetchMu := getFeedFetchMu(cacheKey)
+					fetchMu.Lock()
+					// Entry may have been removed (e.g. feed paused/deleted via
+					// admin before this snapshot); recreate it defensively.
+					entry := getOrCreateCacheEntry(cacheKey)
 					due := now.After(entry.NextRefresh)
-					FeedCacheMu.Unlock()
-
+					var err error
 					if due {
 						log.Printf("Refreshing feed: %s:%s", category.Category, source.Name)
-						FeedCacheMu.Lock()
-						_, err := FetchFeed(ctx, source, category.Category)
-						FeedCacheMu.Unlock()
-						if err != nil {
-							log.Printf("Error fetching %s: %v", source.Name, err)
-						}
+						_, err = FetchFeed(ctx, source, category.Category)
+					}
+					fetchMu.Unlock()
+					if err != nil {
+						log.Printf("Error fetching %s: %v", source.Name, err)
 					}
 				}
 			}
@@ -262,14 +315,15 @@ func RefreshFeedsWorker(ctx context.Context) {
 
 // GetAllFeeds retrieves all available feeds grouped by source
 func GetAllFeeds() []FeedGroup {
-	FeedCacheMu.RLock()
-	defer FeedCacheMu.RUnlock()
-
 	var result []FeedGroup
 
+	// Snapshot config first (lock order: CfgMu before FeedCacheMu).
 	CfgMu.RLock()
 	categories := append([]FeedCategory(nil), Cfg.Feeds...)
 	CfgMu.RUnlock()
+
+	FeedCacheMu.RLock()
+	defer FeedCacheMu.RUnlock()
 
 	for _, category := range categories {
 		for _, source := range category.Sources {

@@ -3,6 +3,7 @@ package backend
 import (
 	"fmt"
 	"os"
+	"sync"
 
 	"gopkg.in/yaml.v3"
 )
@@ -38,6 +39,7 @@ func SaveConfigFile() error {
 // InitFeedCache initializes the feed cache with entries for all configured sources
 func InitFeedCache() {
 	FeedCache = make(map[string]*FeedCacheEntry)
+	feedFetchMu = make(map[string]*sync.Mutex)
 	for _, category := range Cfg.Feeds {
 		for _, source := range category.Sources {
 			FeedCache[feedCacheKey(category.Category, source.Name)] = newCacheEntry()

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync"
 	"testing"
 	"time"
 )
@@ -27,17 +28,20 @@ func setCfg(t *testing.T, cfg Config) {
 	})
 }
 
-// resetFeedCache replaces the global FeedCache with an empty map for the
-// duration of one test.
+// resetFeedCache replaces the global FeedCache and feedFetchMu with empty
+// maps for the duration of one test.
 func resetFeedCache(t *testing.T) {
 	t.Helper()
 	FeedCacheMu.Lock()
 	old := FeedCache
+	oldFetchMu := feedFetchMu
 	FeedCache = make(map[string]*FeedCacheEntry)
+	feedFetchMu = make(map[string]*sync.Mutex)
 	FeedCacheMu.Unlock()
 	t.Cleanup(func() {
 		FeedCacheMu.Lock()
 		FeedCache = old
+		feedFetchMu = oldFetchMu
 		FeedCacheMu.Unlock()
 	})
 }

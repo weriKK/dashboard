@@ -103,11 +103,26 @@ type FeedCacheEntry struct {
 
 // Global state
 var (
-	FeedCache   map[string]*FeedCacheEntry
+	// FeedCache maps feedCacheKey to a feed's cached entry. Entries are
+	// immutable snapshots: fetches build a new *FeedCacheEntry and swap the
+	// pointer in under FeedCacheMu, so a reader that grabs the pointer may
+	// read its fields without any further locking.
+	FeedCache map[string]*FeedCacheEntry
+	// FeedCacheMu guards FeedCache and feedFetchMu STRUCTURE only: map
+	// insert, lookup, delete, and entry pointer swaps. It is a short-held
+	// lock and must never be held across network I/O or while waiting on a
+	// feedFetchMu entry lock.
 	FeedCacheMu sync.RWMutex
-	Cfg         Config
+	// feedFetchMu holds one mutex per feed cache key, serializing fetches of
+	// the same feed (FetchFeedAsync, RefreshFeedsWorker, admin edits hold it
+	// for the duration of a single feed's fetch+cache-update). Guarded by
+	// FeedCacheMu; use getFeedFetchMu to obtain one.
+	feedFetchMu map[string]*sync.Mutex
+
+	Cfg Config
 	// CfgMu guards Cfg against concurrent admin mutations (copy-on-write).
-	// Lock ordering: always acquire CfgMu before FeedCacheMu.
+	// Lock ordering: always acquire CfgMu before FeedCacheMu or a
+	// feedFetchMu entry lock; never take CfgMu while holding either.
 	CfgMu      sync.RWMutex
 	AppVersion string
 )

@@ -109,11 +109,13 @@ func HandleAdminStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func getAdminFeedInfos() []AdminFeedInfo {
-	// Snapshot config first (lock order: CfgMu before FeedCacheMu)
+	// Snapshot config first (lock order: CfgMu before feed-cache locks).
 	CfgMu.RLock()
 	categories := append([]FeedCategory(nil), Cfg.Feeds...)
 	CfgMu.RUnlock()
 
+	// Short-held map lock; entries are immutable snapshots, so field reads
+	// under the RLock are safe and contain no I/O.
 	FeedCacheMu.RLock()
 	defer FeedCacheMu.RUnlock()
 
@@ -199,7 +201,9 @@ func HandleAdminRefresh(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Snapshot config first (lock order: CfgMu before FeedCacheMu)
+	// Snapshot config first (lock order: CfgMu before feed-cache locks).
+	// FetchFeedAsync takes only per-feed locks, so no global lock is needed
+	// here.
 	CfgMu.RLock()
 	categories := append([]FeedCategory(nil), Cfg.Feeds...)
 	CfgMu.RUnlock()

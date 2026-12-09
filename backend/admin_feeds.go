@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 )
 
 // ===== Admin feed management (add / edit / remove feed sources) =====
@@ -25,7 +26,7 @@ func findCategoryIdx(name string) int {
 // mutateCategory applies fn to the category at idx using copy-on-write: a
 // fresh slice is copied, mutated, and assigned, so lock-free readers that
 // snapshot Cfg.Feeds (without CfgMu) never observe partial updates. Callers
-// must hold CfgMu's write lock (lock order: CfgMu before FeedCacheMu).
+// must hold CfgMu's write lock (lock order: CfgMu before feed-cache locks).
 func mutateCategory(idx int, fn func(*FeedCategory)) {
 	categories := append([]FeedCategory(nil), Cfg.Feeds...)
 	fn(&categories[idx])
@@ -89,7 +90,8 @@ func HandleAdminFeedSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Copy-on-write mutation; holds CfgMu, then FeedCacheMu (consistent order).
+	// Copy-on-write mutation; holds CfgMu, then the feed-cache locks
+	// (consistent order: CfgMu before feedFetchMu/FeedCacheMu).
 	CfgMu.Lock()
 	defer CfgMu.Unlock()
 
@@ -159,8 +161,20 @@ func HandleAdminFeedSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Update the live cache
+	// Update the live cache. Take the per-feed fetch locks for the old and
+	// new keys (old first) so an in-flight fetch of either feed finishes and
+	// its cache write lands before we mutate the map, preventing a fetch from
+	// resurrecting a deleted entry. Lock order matches CfgMu-first ordering;
+	// fetches only ever hold one feed lock, so old-then-new cannot deadlock.
 	newCacheKey := feedCacheKey(req.Category, req.Name)
+	fetchMus := []*sync.Mutex{}
+	if oldCacheKey != "" && oldCacheKey != newCacheKey {
+		fetchMus = append(fetchMus, getFeedFetchMu(oldCacheKey))
+	}
+	fetchMus = append(fetchMus, getFeedFetchMu(newCacheKey))
+	for _, m := range fetchMus {
+		m.Lock()
+	}
 	FeedCacheMu.Lock()
 	if oldCacheKey != "" && oldCacheKey != newCacheKey {
 		delete(FeedCache, oldCacheKey)
@@ -169,6 +183,9 @@ func HandleAdminFeedSave(w http.ResponseWriter, r *http.Request) {
 		FeedCache[newCacheKey] = newCacheEntry()
 	}
 	FeedCacheMu.Unlock()
+	for i := len(fetchMus) - 1; i >= 0; i-- {
+		fetchMus[i].Unlock()
+	}
 
 	// Fetch immediately so the feed shows up without waiting for the worker tick
 	FetchFeedAsync(req.Category, newSource, fmt.Sprintf("Admin: initial fetch failed for %s", req.Name))
@@ -231,9 +248,15 @@ func HandleAdminFeedDelete(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cacheKey := feedCacheKey(req.Category, req.Name)
+	// Hold this feed's fetch lock so an in-flight fetch completes (and its
+	// cache write lands) before we delete the entry, so it can't be
+	// resurrected by the fetch's final pointer swap.
+	fetchMu := getFeedFetchMu(cacheKey)
+	fetchMu.Lock()
 	FeedCacheMu.Lock()
 	delete(FeedCache, cacheKey)
 	FeedCacheMu.Unlock()
+	fetchMu.Unlock()
 
 	log.Printf("Admin: feed removed from category %s (%s)", req.Category, req.Name)
 	writeAdminJSON(w, map[string]interface{}{"status": "removed", "category": req.Category, "source": req.Name})
@@ -298,17 +321,18 @@ func HandleAdminFeedToggle(w http.ResponseWriter, r *http.Request) {
 
 	cacheKey := feedCacheKey(req.Category, req.Name)
 	if req.Disabled {
-		// Drop cached items immediately so stale content can't linger in memory
+		// Drop cached items immediately so stale content can't linger in
+		// memory. Hold the feed's fetch lock so an in-flight fetch can't
+		// re-publish the entry after the delete.
+		fetchMu := getFeedFetchMu(cacheKey)
+		fetchMu.Lock()
 		FeedCacheMu.Lock()
 		delete(FeedCache, cacheKey)
 		FeedCacheMu.Unlock()
+		fetchMu.Unlock()
 	} else {
 		// Resumed: make sure a cache entry exists and fetch right away
-		FeedCacheMu.Lock()
-		if _, exists := FeedCache[cacheKey]; !exists {
-			FeedCache[cacheKey] = newCacheEntry()
-		}
-		FeedCacheMu.Unlock()
+		getOrCreateCacheEntry(cacheKey)
 
 		FetchFeedAsync(req.Category, toggled, fmt.Sprintf("Admin: fetch after resume failed for %s", req.Name))
 	}
