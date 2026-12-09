@@ -36,11 +36,11 @@ import (
 // ============================================================================
 
 const (
-	sessionCookieName = "dashboard_session"
-	sessionIdleTTL    = 12 * time.Hour
-	sessionAbsTTL     = 7 * 24 * time.Hour
+	sessionCookieName  = "dashboard_session"
+	sessionIdleTTL     = 12 * time.Hour
+	sessionAbsTTL      = 7 * 24 * time.Hour
 	sessionRememberTTL = 30 * 24 * time.Hour
-	challengeTTL      = 5 * time.Minute
+	challengeTTL       = 5 * time.Minute
 
 	// enrollmentTokenTTL is how long a CLI-issued enrollment token stays valid.
 	enrollmentTokenTTL = 5 * time.Minute
@@ -55,7 +55,7 @@ var (
 )
 
 type challengeEntry struct {
-	session  webauthn.SessionData
+	session   webauthn.SessionData
 	createdAt time.Time
 }
 
@@ -155,9 +155,9 @@ type adminUser struct {
 	creds []webauthn.Credential
 }
 
-func (u *adminUser) WebAuthnID() []byte          { return adminUserID }
-func (u *adminUser) WebAuthnName() string        { return "admin" }
-func (u *adminUser) WebAuthnDisplayName() string { return "Dashboard Admin" }
+func (u *adminUser) WebAuthnID() []byte                         { return adminUserID }
+func (u *adminUser) WebAuthnName() string                       { return "admin" }
+func (u *adminUser) WebAuthnDisplayName() string                { return "Dashboard Admin" }
 func (u *adminUser) WebAuthnCredentials() []webauthn.Credential { return u.creds }
 
 func loadAdminUser() (*adminUser, error) {
@@ -274,6 +274,52 @@ func writeAuthJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(v)
+}
+
+// rateLimitLoginAttempts enforces the 3/min-per-/8-CIDR limit shared by all
+// enrollment and login endpoints. It writes the 429 response and returns
+// false when the caller is over the limit.
+func rateLimitLoginAttempts(w http.ResponseWriter, r *http.Request) bool {
+	if !rateLimiter.IsAllowedInWindow("login:"+cidrKey(GetClientIP(r)), 3, time.Minute) {
+		writeAuthJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many attempts"})
+		return false
+	}
+	return true
+}
+
+// respondWithChallenge stores a WebAuthn session under a fresh random
+// challenge id and returns the begin-ceremony response payload.
+func respondWithChallenge(w http.ResponseWriter, session webauthn.SessionData, options any) {
+	chalMu.Lock()
+	buf := make([]byte, 16)
+	rand.Read(buf)
+	challengeID := hex.EncodeToString(buf)
+	webauthnChals[challengeID] = challengeEntry{session: session, createdAt: time.Now()}
+	chalMu.Unlock()
+
+	writeAuthJSON(w, http.StatusOK, map[string]any{
+		"challengeId": challengeID,
+		"publicKey":   options,
+	})
+}
+
+// newFinishRequest builds the synthetic POST request go-webauthn needs to
+// read the attestation/assertion body.
+func newFinishRequest(credential json.RawMessage) *http.Request {
+	return &http.Request{
+		Method: http.MethodPost,
+		Body:   io.NopCloser(bytes.NewReader(credential)),
+	}
+}
+
+// credentialDisplayName resolves the stored passkey name: trimmed, capped at
+// 64 bytes, with a timestamped default when empty.
+func credentialDisplayName(name string) string {
+	name = truncate(strings.TrimSpace(name), 64)
+	if name == "" {
+		return "Passkey " + time.Now().Format("2006-01-02 15:04")
+	}
+	return name
 }
 
 // ============================================================================
@@ -439,8 +485,7 @@ func RequireSession(next http.Handler) http.Handler {
 
 // HandleAuthLogout destroys the current session and clears the cookie.
 func HandleAuthLogout(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	if cookie, err := r.Cookie(sessionCookieName); err == nil {
@@ -605,24 +650,13 @@ func startRegistration(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	chalMu.Lock()
-	buf := make([]byte, 16)
-	rand.Read(buf)
-	challengeID := hex.EncodeToString(buf)
-	webauthnChals[challengeID] = challengeEntry{session: *session, createdAt: time.Now()}
-	chalMu.Unlock()
-
-	writeAuthJSON(w, http.StatusOK, map[string]any{
-		"challengeId": challengeID,
-		"publicKey":   options,
-	})
+	respondWithChallenge(w, *session, options)
 }
 
 // HandlePasskeyRegisterBegin starts passkey enrollment from an authenticated
 // session.
 func HandlePasskeyRegisterBegin(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	startRegistration(w, r)
@@ -631,12 +665,10 @@ func HandlePasskeyRegisterBegin(w http.ResponseWriter, r *http.Request) {
 // HandleEnrollBegin starts passkey enrollment authorized by a one-time
 // enrollment token (initial provisioning / post-reset re-enrollment).
 func HandleEnrollBegin(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
-	if !rateLimiter.IsAllowedInWindow("login:"+cidrKey(GetClientIP(r)), 3, time.Minute) {
-		writeAuthJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many attempts"})
+	if !rateLimitLoginAttempts(w, r) {
 		return
 	}
 	var req struct {
@@ -649,16 +681,41 @@ func HandleEnrollBegin(w http.ResponseWriter, r *http.Request) {
 	startRegistration(w, r)
 }
 
+// finishRegistration is the completion half shared by both enrollment
+// handlers: it consumes the challenge, loads the admin user, verifies the
+// WebAuthn attestation, and resolves the display name. stage names the flow
+// in the failure log. Returns false after writing the error response.
+func finishRegistration(w http.ResponseWriter, stage, challengeID string, credential json.RawMessage, name string) (*webauthn.Credential, string, bool) {
+	session, ok := consumeChallenge(challengeID)
+	if !ok {
+		writeAuthJSON(w, http.StatusBadRequest, map[string]string{"error": "challenge expired or unknown"})
+		return nil, "", false
+	}
+
+	user, err := loadAdminUser()
+	if err != nil {
+		writeAuthJSON(w, http.StatusInternalServerError, map[string]string{"error": "user load failed"})
+		return nil, "", false
+	}
+
+	cred, err := webauthnSvc.FinishRegistration(user, session, newFinishRequest(credential))
+	if err != nil {
+		log.Printf("%s finish failed: %v", stage, err)
+		writeAuthJSON(w, http.StatusBadRequest, map[string]string{"error": "registration rejected"})
+		return nil, "", false
+	}
+
+	return cred, credentialDisplayName(name), true
+}
+
 // HandleEnrollFinish completes token-authorized enrollment. The token is
 // consumed atomically together with the credential insert, and a session
 // cookie is set so the admin is signed in right away.
 func HandleEnrollFinish(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
-	if !rateLimiter.IsAllowedInWindow("login:"+cidrKey(GetClientIP(r)), 3, time.Minute) {
-		writeAuthJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many attempts"})
+	if !rateLimitLoginAttempts(w, r) {
 		return
 	}
 	var req struct {
@@ -671,31 +728,10 @@ func HandleEnrollFinish(w http.ResponseWriter, r *http.Request) {
 		writeAuthJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid or expired token"})
 		return
 	}
-	session, ok := consumeChallenge(req.ChallengeID)
+
+	cred, name, ok := finishRegistration(w, "Enrollment", req.ChallengeID, req.Credential, req.Name)
 	if !ok {
-		writeAuthJSON(w, http.StatusBadRequest, map[string]string{"error": "challenge expired or unknown"})
 		return
-	}
-
-	user, err := loadAdminUser()
-	if err != nil {
-		writeAuthJSON(w, http.StatusInternalServerError, map[string]string{"error": "user load failed"})
-		return
-	}
-	finishReq := &http.Request{
-		Method: http.MethodPost,
-		Body:   io.NopCloser(bytes.NewReader(req.Credential)),
-	}
-	cred, err := webauthnSvc.FinishRegistration(user, session, finishReq)
-	if err != nil {
-		log.Printf("Enrollment finish failed: %v", err)
-		writeAuthJSON(w, http.StatusBadRequest, map[string]string{"error": "registration rejected"})
-		return
-	}
-
-	name := truncate(strings.TrimSpace(req.Name), 64)
-	if name == "" {
-		name = "Passkey " + time.Now().Format("2006-01-02 15:04")
 	}
 
 	// Consume the token and store the credential in one transaction so a
@@ -739,8 +775,7 @@ func HandleEnrollFinish(w http.ResponseWriter, r *http.Request) {
 
 // HandlePasskeyRegisterFinish completes passkey enrollment (session required).
 func HandlePasskeyRegisterFinish(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	var req struct {
@@ -752,32 +787,10 @@ func HandlePasskeyRegisterFinish(w http.ResponseWriter, r *http.Request) {
 		writeAuthJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request"})
 		return
 	}
-	session, ok := consumeChallenge(req.ChallengeID)
+
+	cred, name, ok := finishRegistration(w, "Passkey register", req.ChallengeID, req.Credential, req.Name)
 	if !ok {
-		writeAuthJSON(w, http.StatusBadRequest, map[string]string{"error": "challenge expired or unknown"})
 		return
-	}
-
-	user, err := loadAdminUser()
-	if err != nil {
-		writeAuthJSON(w, http.StatusInternalServerError, map[string]string{"error": "user load failed"})
-		return
-	}
-
-	finishReq := &http.Request{
-		Method: http.MethodPost,
-		Body:   io.NopCloser(bytes.NewReader(req.Credential)),
-	}
-	cred, err := webauthnSvc.FinishRegistration(user, session, finishReq)
-	if err != nil {
-		log.Printf("Passkey register finish failed: %v", err)
-		writeAuthJSON(w, http.StatusBadRequest, map[string]string{"error": "registration rejected"})
-		return
-	}
-
-	name := truncate(strings.TrimSpace(req.Name), 64)
-	if name == "" {
-		name = "Passkey " + time.Now().Format("2006-01-02 15:04")
 	}
 	if err := saveCredential(cred, name); err != nil {
 		writeAuthJSON(w, http.StatusInternalServerError, map[string]string{"error": "save failed"})
@@ -789,12 +802,10 @@ func HandlePasskeyRegisterFinish(w http.ResponseWriter, r *http.Request) {
 
 // HandlePasskeyLoginBegin starts a passkey login (discoverable).
 func HandlePasskeyLoginBegin(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
-	if !rateLimiter.IsAllowedInWindow("login:"+cidrKey(GetClientIP(r)), 3, time.Minute) {
-		writeAuthJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many attempts"})
+	if !rateLimitLoginAttempts(w, r) {
 		return
 	}
 
@@ -810,27 +821,15 @@ func HandlePasskeyLoginBegin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	chalMu.Lock()
-	buf := make([]byte, 16)
-	rand.Read(buf)
-	challengeID := hex.EncodeToString(buf)
-	webauthnChals[challengeID] = challengeEntry{session: *session, createdAt: time.Now()}
-	chalMu.Unlock()
-
-	writeAuthJSON(w, http.StatusOK, map[string]any{
-		"challengeId": challengeID,
-		"publicKey":   options,
-	})
+	respondWithChallenge(w, *session, options)
 }
 
 // HandlePasskeyLoginFinish verifies an assertion and sets a session cookie.
 func HandlePasskeyLoginFinish(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
-	if !rateLimiter.IsAllowedInWindow("login:"+cidrKey(GetClientIP(r)), 3, time.Minute) {
-		writeAuthJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many attempts"})
+	if !rateLimitLoginAttempts(w, r) {
 		return
 	}
 
@@ -862,11 +861,7 @@ func HandlePasskeyLoginFinish(w http.ResponseWriter, r *http.Request) {
 		return nil, fmt.Errorf("unknown credential")
 	}
 
-	finishReq := &http.Request{
-		Method: http.MethodPost,
-		Body:   io.NopCloser(bytes.NewReader(req.Credential)),
-	}
-	_, cred, err := webauthnSvc.FinishPasskeyLogin(lookup, session, finishReq)
+	_, cred, err := webauthnSvc.FinishPasskeyLogin(lookup, session, newFinishRequest(req.Credential))
 	if err != nil {
 		log.Printf("WARNING: failed passkey login from %s: %v", GetClientIP(r), err)
 		writeAuthJSON(w, http.StatusUnauthorized, map[string]string{"error": "passkey rejected"})

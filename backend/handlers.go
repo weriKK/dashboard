@@ -8,6 +8,16 @@ import (
 	"time"
 )
 
+// requireMethod writes a 405 response and returns false when the request
+// method is not method, so call sites read: if !requireMethod(...) { return }.
+func requireMethod(w http.ResponseWriter, r *http.Request, method string) bool {
+	if r.Method != method {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return false
+	}
+	return true
+}
+
 // topRatedDashboardLimit controls how many globally ranked candidates are sent
 // to the frontend for TOP badge mapping.
 //
@@ -21,8 +31,7 @@ const topRatedDashboardLimit = 25
 
 // HandleDashboard returns the complete dashboard data
 func HandleDashboard(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
 
@@ -42,8 +51,7 @@ func HandleDashboard(w http.ResponseWriter, r *http.Request) {
 
 // HandleClickFeedback records user click feedback for ML training
 func HandleClickFeedback(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 

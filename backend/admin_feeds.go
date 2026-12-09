@@ -32,8 +32,7 @@ type AdminFeedDeleteRequest struct {
 // HandleAdminFeedSave adds a new feed source or edits an existing one.
 // Config changes are persisted to config.yaml and take effect immediately.
 func HandleAdminFeedSave(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 
@@ -174,8 +173,7 @@ func HandleAdminFeedSave(w http.ResponseWriter, r *http.Request) {
 
 // HandleAdminFeedDelete removes a feed source from the config and cache.
 func HandleAdminFeedDelete(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 
@@ -250,8 +248,7 @@ type AdminFeedToggleRequest struct {
 // HandleAdminFeedToggle pauses or resumes a feed source.
 // Paused feeds stay in config.yaml but are not fetched and hidden from the dashboard.
 func HandleAdminFeedToggle(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 

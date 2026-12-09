@@ -24,11 +24,11 @@ type AdminStatusResponse struct {
 }
 
 type AdminServerInfo struct {
-	Version       string `json:"version"`
-	Port          int    `json:"port"`
-	StartTime     string `json:"startTime"`
-	UptimeSeconds int64  `json:"uptimeSeconds"`
-	AuthConfigured bool  `json:"authConfigured"`
+	Version        string `json:"version"`
+	Port           int    `json:"port"`
+	StartTime      string `json:"startTime"`
+	UptimeSeconds  int64  `json:"uptimeSeconds"`
+	AuthConfigured bool   `json:"authConfigured"`
 }
 
 type AdminFeedInfo struct {
@@ -84,17 +84,16 @@ type AdminRuntimeInfo struct {
 // HandleAdminStatus returns a snapshot of all internal state for the admin console.
 // Protected by HMAC middleware in main.go.
 func HandleAdminStatus(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
 
 	resp := AdminStatusResponse{
 		Server: AdminServerInfo{
-			Version:       AppVersion,
-			Port:          Cfg.Server.Port,
-			StartTime:     serverStartTime.UTC().Format(time.RFC3339),
-			UptimeSeconds: int64(time.Since(serverStartTime).Seconds()),
+			Version:        AppVersion,
+			Port:           Cfg.Server.Port,
+			StartTime:      serverStartTime.UTC().Format(time.RFC3339),
+			UptimeSeconds:  int64(time.Since(serverStartTime).Seconds()),
 			AuthConfigured: hasPasskeys(),
 		},
 		Feeds: getAdminFeedInfos(),
@@ -188,8 +187,7 @@ type AdminRefreshRequest struct {
 // HandleAdminRefresh triggers an immediate feed refresh (single feed or all).
 // The fetch happens in the background; the endpoint returns immediately.
 func HandleAdminRefresh(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 
@@ -233,8 +231,7 @@ func HandleAdminRefresh(w http.ResponseWriter, r *http.Request) {
 
 // HandleAdminMLReset clears all learned token weights (DB + memory)
 func HandleAdminMLReset(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 
@@ -248,8 +245,7 @@ func HandleAdminMLReset(w http.ResponseWriter, r *http.Request) {
 
 // HandleAdminMLPrune removes click events older than the retention window
 func HandleAdminMLPrune(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 
@@ -263,8 +259,7 @@ func HandleAdminMLPrune(w http.ResponseWriter, r *http.Request) {
 
 // HandleAdminMLDecay applies token weight decay immediately
 func HandleAdminMLDecay(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 
@@ -277,7 +272,6 @@ func HandleAdminMLDecay(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeAdminJSON(w http.ResponseWriter, v interface{}) {
-	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	json.NewEncoder(w).Encode(v)
+	writeAuthJSON(w, http.StatusOK, v)
 }
