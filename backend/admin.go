@@ -199,8 +199,13 @@ func HandleAdminRefresh(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Snapshot config first (lock order: CfgMu before FeedCacheMu)
+	CfgMu.RLock()
+	categories := append([]FeedCategory(nil), Cfg.Feeds...)
+	CfgMu.RUnlock()
+
 	refreshed := 0
-	for _, category := range Cfg.Feeds {
+	for _, category := range categories {
 		for _, source := range category.Sources {
 			if source.Disabled {
 				continue // paused feeds are not refreshed

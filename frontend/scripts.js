@@ -132,21 +132,21 @@
           const topRatedBadge = topRated
             ? `<span class="top-rated-badge" title="Top ${topRated.rank} rated · ${topRated.score}%">Top ${topRated.rank}</span>`
             : '';
-          return `<li class="${topRatedClass.trim()}"><a href="${item.link}" target="_blank" rel="noopener noreferrer" class="${ageClass}">${item.title}</a><div class="item-meta-right">${topRatedBadge}<span class="age">${age}</span></div></li>`;
+          return `<li class="${topRatedClass.trim()}"><a href="${escapeHtml(item.link)}" target="_blank" rel="noopener noreferrer" class="${ageClass}">${escapeHtml(item.title)}</a><div class="item-meta-right">${topRatedBadge}<span class="age">${age}</span></div></li>`;
         })
         .join('');
 
       const draggableAttr = isMobile ? '' : ' draggable="true"';
 
       return `
-          <div class="card feed-card" style="--accent: ${categoryColor}" data-feed-name="${feedKey}" data-column="0">
+          <div class="card feed-card" style="--accent: ${categoryColor}" data-feed-name="${escapeHtml(feedKey)}" data-column="0">
           <div class="feed-topline"></div>
           <div class="feed-titlebar"${draggableAttr}>
         <div>
-          ${siteUrl ? `<a class="card-link feed-title-label" href="${siteUrl}" target="_blank" rel="noopener noreferrer">${categoryName}</a>` : `<span class="feed-title-label">${categoryName}</span>`}
+          ${siteUrl ? `<a class="card-link feed-title-label" href="${escapeHtml(siteUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(categoryName)}</a>` : `<span class="feed-title-label">${escapeHtml(categoryName)}</span>`}
         </div>
         <div>
-          <select class="feed-count-select" data-feed-key="${feedKey}">
+          <select class="feed-count-select" data-feed-key="${escapeHtml(feedKey)}">
             ${[3, 4, 5, 6, 7, 8, 9, 10, 15, 20].map(n => `<option value="${n}" ${n === itemCount ? 'selected' : ''}>${n} items</option>`).join('')}
           </select>
         </div>
@@ -158,7 +158,7 @@
   `;
     }
 
-    function sendFeedback(title, link) {
+    function sendFeedback(title, link, source) {
       // Only send when the user enabled click reporting in the admin console
       // AND has a valid session. Otherwise no request is made at all.
       if (localStorage.getItem('dashboardClickReporting') !== '1') return;
@@ -168,6 +168,7 @@
         itemTitle: title,
         itemLink: link,
         category: 'user_click',
+        source: source || '',
       });
 
       fetch(`${API_BASE}/api/feedback`, {
@@ -183,7 +184,8 @@
     function trackClick(event) {
       const anchor = event.target.closest('a[href^="http"]');
       if (anchor) {
-        sendFeedback(anchor.textContent, anchor.href);
+        const card = anchor.closest('.feed-card');
+        sendFeedback(anchor.textContent, anchor.href, card ? card.getAttribute('data-feed-name') : '');
       }
     }
 
@@ -192,7 +194,8 @@
       if (event.button === 1) {
         const anchor = event.target.closest('a[href^="http"]');
         if (anchor) {
-          sendFeedback(anchor.textContent, anchor.href);
+          const card = anchor.closest('.feed-card');
+          sendFeedback(anchor.textContent, anchor.href, card ? card.getAttribute('data-feed-name') : '');
         }
       }
     }
@@ -442,9 +445,7 @@
             ${lastDashboardData ? 'Showing cached data. Will retry in 5 minutes.' : 'Please check:'}
             ${!lastDashboardData ? `
             <ul>
-              <li>Backend server is running on port 8080</li>
               <li>config.yaml is properly configured</li>
-              <li>Finnhub API key is set (if using stock data)</li>
               <li>RSS feed URLs are accessible</li>
             </ul>
             ` : ''}
