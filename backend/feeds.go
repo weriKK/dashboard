@@ -141,10 +141,6 @@ func FetchFeed(ctx context.Context, source FeedSource, category string) (*FeedCa
 					Title:       item.Title,
 					Link:        item.Link,
 					PublishedAt: pubTime,
-					Source:      source.Name,
-					Category:    category,
-					Description: item.Description,
-					GUID:        item.GUID,
 				})
 			}
 

@@ -55,10 +55,6 @@ type FeedItem struct {
 	Title       string    `json:"title"`
 	Link        string    `json:"link"`
 	PublishedAt time.Time `json:"publishedAt"`
-	Source      string    `json:"source"`
-	Category    string    `json:"category"`
-	Description string    `json:"description"`
-	GUID        string    `json:"guid"`
 }
 
 // FeedGroup represents a single feed source and its items
