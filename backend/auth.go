@@ -120,12 +120,17 @@ func InitAuth(dbPath string) error {
 		return err
 	}
 
-	// Base config; per-request RPID/origin options override these so the same
-	// server works on localhost and behind a production domain.
+	// Base config; per-request RPID/origin options override the RP ID, but the
+	// origin is validated against RPOrigins, so every origin the dashboard is
+	// served from must be listed in server.rpOrigins (config.yaml).
+	allowedOrigins := Cfg.Server.RPOrigins
+	if len(allowedOrigins) == 0 {
+		allowedOrigins = []string{"http://localhost:8080"}
+	}
 	webauthnSvc, err = webauthn.New(&webauthn.Config{
 		RPDisplayName: "Personal Dashboard",
 		RPID:          "localhost",
-		RPOrigins:     []string{"http://localhost:8080"},
+		RPOrigins:     allowedOrigins,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to initialize webauthn: %w", err)
@@ -220,6 +225,8 @@ func isHTTPS(r *http.Request) bool {
 }
 
 // rpInfo derives the WebAuthn relying party ID and origin for a request.
+// The derived origin must be listed in server.rpOrigins or the ceremony
+// will be rejected by go-webauthn's RPOrigins validation.
 func rpInfo(r *http.Request) (rpid string, origin string) {
 	host := r.Host
 	hostname := host

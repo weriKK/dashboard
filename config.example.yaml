@@ -5,6 +5,11 @@
 server:
   # Server will listen on 0.0.0.0:8080
   port: 8080
+  # Origins allowed for WebAuthn (passkey) ceremonies. Every scheme://host
+  # the dashboard is reachable on must be listed here (e.g. https://example.com).
+  # Defaults to http://localhost:8080 when omitted.
+  rpOrigins:
+    - http://localhost:8080
 
 # RSS Feeds Configuration
 feeds:

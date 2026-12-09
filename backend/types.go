@@ -15,6 +15,10 @@ type Config struct {
 
 type ServerConfig struct {
 	Port int `yaml:"port"`
+	// RPOrigins is the allowlist of origins (e.g. "https://example.com")
+	// that WebAuthn ceremonies may run on. Defaults to http://localhost:8080
+	// for local development.
+	RPOrigins []string `yaml:"rpOrigins,omitempty"`
 }
 
 type FeedCategory struct {
