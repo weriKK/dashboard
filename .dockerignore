@@ -1,0 +1,15 @@
+# Keep the build context minimal and avoid leaking host secrets/data.
+# NOTE: do NOT exclude frontend/ — the Dockerfile copies it into the final image.
+.git
+.github
+data
+config.yaml
+*.db
+*.db-*
+*.exe
+*.log
+Makefile
+deploy.sh
+README.md
+todo.md
+.gitignore
