@@ -1,0 +1,187 @@
+package backend
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestHandleHealthz(t *testing.T) {
+	rec := httptest.NewRecorder()
+	HandleHealthz(rec, httptest.NewRequest(http.MethodGet, "/api/healthz", nil))
+
+	if rec.Code != http.StatusOK {
+		t.Errorf("status = %d, want 200", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+		t.Errorf("Content-Type = %q, want application/json", ct)
+	}
+	var body map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("body is not JSON: %v", err)
+	}
+	if body["status"] != "ok" {
+		t.Errorf("body = %v, want status=ok", body)
+	}
+}
+
+func TestSecurityHeadersMiddleware(t *testing.T) {
+	handler := SecurityHeadersMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+
+	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if got := rec.Header().Get("Referrer-Policy"); got != "same-origin" {
+		t.Errorf("Referrer-Policy = %q, want same-origin", got)
+	}
+	if got := rec.Header().Get("X-Frame-Options"); got != "DENY" {
+		t.Errorf("X-Frame-Options = %q, want DENY", got)
+	}
+
+	csp := rec.Header().Get("Content-Security-Policy")
+	if csp == "" {
+		t.Fatal("Content-Security-Policy header missing")
+	}
+	// script-src must be exactly 'self' (no 'unsafe-inline') even though
+	// style-src keeps 'unsafe-inline'.
+	var scriptSrc string
+	for _, directive := range strings.Split(csp, ";") {
+		directive = strings.TrimSpace(directive)
+		if strings.HasPrefix(directive, "script-src") {
+			scriptSrc = directive
+		}
+	}
+	if scriptSrc != "script-src 'self'" {
+		t.Errorf("script-src directive = %q, want %q", scriptSrc, "script-src 'self'")
+	}
+	if strings.Contains(rec.Header().Get("Content-Security-Policy"), "script-src 'self' 'unsafe-inline'") {
+		t.Error("script-src must not contain 'unsafe-inline'")
+	}
+}
+
+// seedDashboardConfig installs a minimal in-memory feed config plus one
+// cached feed with a single item, isolated from the developer's real
+// config.yaml and data/ directory.
+func seedDashboardConfig(t *testing.T) {
+	t.Helper()
+	setCfg(t, Config{
+		Feeds: []FeedCategory{{
+			Category: "tech",
+			Color:    "#123456",
+			Sources: []FeedSource{{
+				Name: "TestSource",
+				URL:  "http://example.invalid/feed.xml",
+				Site: "http://example.invalid",
+			}},
+		}},
+		Refresh: RefreshConfig{IntervalMinutes: 15, MaxIntervalMinutes: 60},
+	})
+	resetFeedCache(t)
+
+	// Empty TokenWeights guarantees GetTopRatedItems short-circuits, so the
+	// dashboard test does not need the ML store.
+	TokenWeightMu.Lock()
+	oldWeights := TokenWeights
+	TokenWeights = map[string]float64{}
+	TokenWeightMu.Unlock()
+	t.Cleanup(func() {
+		TokenWeightMu.Lock()
+		TokenWeights = oldWeights
+		TokenWeightMu.Unlock()
+	})
+
+	FeedCacheMu.Lock()
+	FeedCache[feedCacheKey("tech", "TestSource")] = &FeedCacheEntry{
+		Items: []*FeedItem{{
+			Title:       "Hello world",
+			Link:        "http://example.invalid/items/1",
+			PublishedAt: time.Now().Add(-time.Hour),
+		}},
+	}
+	FeedCacheMu.Unlock()
+}
+
+func TestHandleDashboard(t *testing.T) {
+	seedDashboardConfig(t)
+
+	rec := httptest.NewRecorder()
+	HandleDashboard(rec, httptest.NewRequest(http.MethodGet, "/api/dashboard", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+
+	var payload map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("body is not JSON: %v", err)
+	}
+
+	feeds, ok := payload["feeds"].([]any)
+	if !ok || len(feeds) != 1 {
+		t.Fatalf("feeds = %v, want exactly one group", payload["feeds"])
+	}
+	group, ok := feeds[0].(map[string]any)
+	if !ok {
+		t.Fatalf("feeds[0] is not an object: %v", feeds[0])
+	}
+	items, ok := group["items"].([]any)
+	if !ok || len(items) != 1 {
+		t.Fatalf("group items = %v, want exactly one item", group["items"])
+	}
+	item, ok := items[0].(map[string]any)
+	if !ok {
+		t.Fatalf("items[0] is not an object: %v", items[0])
+	}
+
+	// Regression lock: dashboard item payload is slimmed to
+	// title/link/publishedAt only.
+	wantKeys := map[string]bool{"title": true, "link": true, "publishedAt": true}
+	for k := range item {
+		if !wantKeys[k] {
+			t.Errorf("unexpected item key %q in dashboard payload (keys: %v)", k, keysOf(item))
+		}
+	}
+	for k := range wantKeys {
+		if _, ok := item[k]; !ok {
+			t.Errorf("missing expected item key %q", k)
+		}
+	}
+
+	if _, ok := payload["topRated"]; !ok {
+		t.Error("topRated key missing from response")
+	}
+}
+
+func TestHandleDashboardRejectsNonGet(t *testing.T) {
+	seedDashboardConfig(t)
+	rec := httptest.NewRecorder()
+	HandleDashboard(rec, httptest.NewRequest(http.MethodPost, "/api/dashboard", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("status = %d, want 405", rec.Code)
+	}
+	if got := rec.Body.String(); got != "Method not allowed\n" {
+		t.Errorf("body = %q, want %q", got, "Method not allowed\n")
+	}
+}
+
+func TestHandleFrontendUnknownPath(t *testing.T) {
+	rec := httptest.NewRecorder()
+	HandleFrontend(rec, httptest.NewRequest(http.MethodGet, "/no-such-asset.js", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("status = %d, want 404", rec.Code)
+	}
+}
+
+func keysOf(m map[string]any) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
+}
