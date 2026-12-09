@@ -60,7 +60,9 @@ services:
     container_name: $CONTAINER_NAME
     restart: unless-stopped
     ports:
-      - "8080:8080"
+      # Bind to loopback only — the reverse proxy on this host forwards to it.
+      # Change to "8080:8080" only if direct external access is intended.
+      - "127.0.0.1:8080:8080"
     environment:
       - DASHBOARD_VERSION=${DASHBOARD_VERSION}
     volumes:
