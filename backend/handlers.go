@@ -105,5 +105,17 @@ func HandleFrontend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if r.URL.Path == "/auth.js" {
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		http.ServeFile(w, r, filepath.Join(frontendDir, "auth.js"))
+		return
+	}
+
+	if r.URL.Path == "/admin.js" {
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		http.ServeFile(w, r, filepath.Join(frontendDir, "admin.js"))
+		return
+	}
+
 	http.NotFound(w, r)
 }
