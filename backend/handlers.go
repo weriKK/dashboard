@@ -29,6 +29,14 @@ func requireMethod(w http.ResponseWriter, r *http.Request, method string) bool {
 //     find enough visible matches to fill the badge quota.
 const topRatedDashboardLimit = 25
 
+// HandleHealthz is a cheap liveness probe: always 200, no auth, no rate
+// limit, and no feed/DB checks so it stays safe for frequent polling.
+func HandleHealthz(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+}
+
 // HandleDashboard returns the complete dashboard data
 func HandleDashboard(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {

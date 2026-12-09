@@ -7,7 +7,9 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 	"time"
 )
 
@@ -60,8 +62,12 @@ func main() {
 		log.Printf("Warning: failed to apply token decay: %v", err)
 	}
 
+	// Signal context: canceled on SIGINT/SIGTERM so background workers stop.
+	sigCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+
 	// Start background workers
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(sigCtx)
 	defer cancel()
 
 	go backend.RefreshFeedsWorker(ctx)
@@ -99,6 +105,9 @@ func main() {
 	// API endpoints with rate limiting
 	// Read endpoints: 300 requests/minute per IP
 	// Write endpoints: 120 requests/minute per IP
+
+	// Liveness probe: no auth, no rate limit.
+	mux.HandleFunc("/api/healthz", backend.HandleHealthz)
 
 	mux.Handle("/api/dashboard", backend.RateLimitMiddleware(http.HandlerFunc(backend.HandleDashboard), 300))
 
@@ -140,10 +149,31 @@ func main() {
 	// Serve frontend
 	mux.HandleFunc("/", backend.HandleFrontend)
 
-	// Start server
+	// Start server with graceful shutdown on SIGINT/SIGTERM.
 	addr := fmt.Sprintf(":%d", backend.Cfg.Server.Port)
 	log.Printf("Starting server on %s", addr)
-	if err := http.ListenAndServe(addr, mux); err != nil {
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	srvErr := make(chan error, 1)
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			srvErr <- err
+		}
+	}()
+
+	select {
+	case err := <-srvErr:
 		log.Fatalf("Server error: %v", err)
+	case <-sigCtx.Done():
+		log.Printf("Shutting down...")
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer shutdownCancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			log.Fatalf("Shutdown error: %v", err)
+		}
 	}
 }
