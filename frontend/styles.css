@@ -1196,29 +1196,13 @@
     }
 
     /* ===== SESSION AUTH (settings panel) ===== */
-    #settingsPanel .auth-remember {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      margin: 8px 0 0;
+    #settingsPanel .auth-hint {
       text-transform: none;
       letter-spacing: normal;
       font-weight: normal;
       font-size: 12px;
       color: #b8c4d0;
-      cursor: pointer;
-    }
-
-    #settingsPanel .auth-remember input[type="checkbox"] {
-      width: auto;
-      padding: 0;
-      margin: 0;
-      background: transparent;
-      border: none;
-      border-radius: 0;
-      font-family: inherit;
-      accent-color: #4a9eda;
-      cursor: pointer;
+      line-height: 1.5;
     }
 
     .auth-status-line {
@@ -1270,31 +1254,3 @@
       font-size: 13px;
     }
 
-    /* Password show/hide toggle */
-    #settingsPanel .auth-password-row {
-      position: relative;
-      display: flex;
-      align-items: center;
-    }
-
-    #settingsPanel .auth-password-row input {
-      flex: 1;
-      padding-right: 36px; /* room for the eye icon; needs ID specificity to win */
-    }
-
-    .auth-eye-btn {
-      position: absolute;
-      right: 6px;
-      background: none;
-      border: none;
-      cursor: pointer;
-      font-size: 14px;
-      line-height: 1;
-      padding: 4px;
-      opacity: 0.55;
-      transition: opacity 0.15s;
-    }
-
-    .auth-eye-btn:hover {
-      opacity: 1;
-    }

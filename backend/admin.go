@@ -95,7 +95,7 @@ func HandleAdminStatus(w http.ResponseWriter, r *http.Request) {
 			Port:          Cfg.Server.Port,
 			StartTime:     serverStartTime.UTC().Format(time.RFC3339),
 			UptimeSeconds: int64(time.Since(serverStartTime).Seconds()),
-			AuthConfigured: adminPasswordConfigured() || hasPasskeys(),
+			AuthConfigured: hasPasskeys(),
 		},
 		Feeds: getAdminFeedInfos(),
 		ML:    getAdminMLInfo(),

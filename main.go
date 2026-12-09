@@ -19,10 +19,7 @@ func main() {
 		log.Fatalf("Failed to load configuration: %v", err)
 	}
 
-	// Initialize caches
-	backend.InitFeedCache()
-
-	// Initialize SQLite store for ML persistence
+	// Auth store path (next to the ML database).
 	dbPath := backend.Cfg.ML.DBPath
 	if dbPath == "" {
 		dbPath = "data/ml_preferences.db"
@@ -30,13 +27,24 @@ func main() {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0755); err != nil {
 		log.Fatalf("Failed to create data directory: %v", err)
 	}
+	authPath := filepath.Join(filepath.Dir(dbPath), "auth.db")
+
+	// CLI mode: `dashboard-backend admin init|reset` operates on the auth
+	// store and exits without starting the server. Works via docker exec.
+	if len(os.Args) > 1 && os.Args[1] == "admin" {
+		os.Exit(backend.RunAdminCLI(authPath, os.Args[2:]))
+	}
+
+	// Initialize caches
+	backend.InitFeedCache()
+
+	// Initialize SQLite store for ML persistence
 	if err := backend.OpenStore(dbPath); err != nil {
 		log.Fatalf("Failed to open store: %v", err)
 	}
 	defer backend.CloseStore()
 
 	// Initialize session/passkey auth store (next to the ML database)
-	authPath := filepath.Join(filepath.Dir(dbPath), "auth.db")
 	if err := backend.InitAuth(authPath); err != nil {
 		log.Fatalf("Failed to open auth store: %v", err)
 	}
@@ -110,9 +118,11 @@ func main() {
 	mux.Handle("/api/feedback", feedbackHandler)
 
 	// Authentication endpoints.
-	// Login/passkey-login are rate-limited per /8 CIDR inside the handlers.
-	mux.Handle("/api/auth/login", backend.MaxBodySizeMiddleware(http.HandlerFunc(backend.HandleAuthLogin), 4096))
+	// Passkey-login and token-based enrollment are rate-limited per /8 CIDR
+	// inside the handlers.
 	mux.Handle("/api/auth/logout", backend.RequireSession(http.HandlerFunc(backend.HandleAuthLogout)))
+	mux.Handle("/api/auth/enroll/begin", backend.MaxBodySizeMiddleware(http.HandlerFunc(backend.HandleEnrollBegin), 4096))
+	mux.Handle("/api/auth/enroll/finish", backend.MaxBodySizeMiddleware(http.HandlerFunc(backend.HandleEnrollFinish), 64*1024))
 	mux.Handle("/api/auth/session", http.HandlerFunc(backend.HandleAuthSession))
 	mux.Handle("/api/auth/passkey/login/begin", http.HandlerFunc(backend.HandlePasskeyLoginBegin))
 	mux.Handle("/api/auth/passkey/login/finish", backend.MaxBodySizeMiddleware(http.HandlerFunc(backend.HandlePasskeyLoginFinish), 64*1024))

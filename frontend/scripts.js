@@ -484,7 +484,7 @@
 
 
     // ================= AUTHENTICATION =================
-    // Session-cookie based. Login (password or passkey) happens in the
+    // Passkey-only, session-cookie based. Login and enrollment happen in the
     // settings panel; the cookie is HttpOnly so no secret lives in JS storage.
 
     const authState = { authenticated: false, hasPasskeys: false };
@@ -493,9 +493,8 @@
     const settingsStatus = document.getElementById('settingsStatus');
     const authLoggedOut = document.getElementById('authLoggedOut');
     const authLoggedIn = document.getElementById('authLoggedIn');
-    const authPasswordInput = document.getElementById('authPasswordInput');
-    const authRememberInput = document.getElementById('authRememberInput');
     const passkeyLoginBtn = document.getElementById('passkeyLoginBtn');
+    const enrollTokenInput = document.getElementById('enrollTokenInput');
 
     function setSettingsStatus(text, kind) {
       settingsStatus.textContent = text;
@@ -527,26 +526,6 @@
       renderAuthUi();
     }
 
-    async function loginWithPassword() {
-      const password = authPasswordInput.value;
-      if (!password) { setSettingsStatus('Enter the admin password', 'error'); return; }
-      try {
-        const resp = await fetch(`${API_BASE}/api/auth/login`, {
-          method: 'POST',
-          credentials: 'include',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ password, remember: authRememberInput.checked }),
-        });
-        if (resp.status === 429) { setSettingsStatus('Too many attempts — wait a minute', 'error'); return; }
-        if (!resp.ok) { setSettingsStatus('Invalid password', 'error'); return; }
-        authPasswordInput.value = '';
-        await refreshAuthState();
-        setSettingsStatus('✓ Signed in', 'ok');
-      } catch (e) {
-        setSettingsStatus('Login failed — is the server running?', 'error');
-      }
-    }
-
     async function logout() {
       try {
         await fetch(`${API_BASE}/api/auth/logout`, { method: 'POST', credentials: 'include' });
@@ -560,27 +539,40 @@
       settingsPanel.classList.toggle('visible');
       if (settingsPanel.classList.contains('visible')) {
         refreshAuthState();
-        if (!authState.authenticated) authPasswordInput.focus();
+        if (!authState.authenticated && authState.hasPasskeys) passkeyLoginBtn.focus();
       }
     });
 
-    document.getElementById('loginBtn').addEventListener('click', loginWithPassword);
-    authPasswordInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') loginWithPassword();
-    });
-
-    // Show/hide password toggle (off by default)
-    const togglePasswordBtn = document.getElementById('togglePasswordBtn');
-    togglePasswordBtn.addEventListener('click', () => {
-      const show = authPasswordInput.type === 'password';
-      authPasswordInput.type = show ? 'text' : 'password';
-      togglePasswordBtn.innerHTML = show ? '&#128584;' : '&#128065;'; // 🙈 / 👁
-      togglePasswordBtn.title = show ? 'Hide password' : 'Show password';
-      togglePasswordBtn.setAttribute('aria-label', togglePasswordBtn.title);
-      authPasswordInput.focus();
-    });
     document.getElementById('logoutBtn').addEventListener('click', logout);
     passkeyLoginBtn.addEventListener('click', () => passkeyLogin(setSettingsStatus));
+
+    // Passkey enrollment authorized by a one-time enrollment token.
+    document.getElementById('enrollTokenBtn').addEventListener('click', async () => {
+      const token = enrollTokenInput.value.trim();
+      if (!token) { setSettingsStatus('Paste the enrollment token first', 'error'); return; }
+      try {
+        const beginResp = await fetch(`${API_BASE}/api/auth/enroll/begin`, {
+          method: 'POST', credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token }),
+        });
+        if (beginResp.status === 429) { setSettingsStatus('Too many attempts — wait a minute', 'error'); return; }
+        if (!beginResp.ok) { setSettingsStatus('Invalid or expired token', 'error'); return; }
+        const begin = await beginResp.json();
+        const cred = await navigator.credentials.create({ publicKey: toPublicKeyOptions(begin.publicKey) });
+        const finishResp = await fetch(`${API_BASE}/api/auth/enroll/finish`, {
+          method: 'POST', credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token, challengeId: begin.challengeId, credential: credentialToJSON(cred) }),
+        });
+        if (!finishResp.ok) { setSettingsStatus('Enrollment rejected — token may be used up', 'error'); return; }
+        enrollTokenInput.value = '';
+        await refreshAuthState();
+        setSettingsStatus('✓ Passkey enrolled — signed in', 'ok');
+      } catch (e) {
+        setSettingsStatus('Enrollment failed: ' + e.message, 'error');
+      }
+    });
 
     // Close panel
     document.getElementById('closeBtnSettings').addEventListener('click', () => {
@@ -789,7 +781,6 @@
         closeAdmin();
         settingsPanel.classList.add('visible');
         refreshAuthState();
-        authPasswordInput.focus();
       });
     }
 
@@ -830,6 +821,9 @@
         btn.classList.toggle('active', btn.getAttribute('data-tab') === tab);
       });
       renderAdmin();
+      // Fetch fresh passkey/session data on tab open; renderAdmin shows the
+      // cached snapshot until loadAdminSecurity re-renders with live data.
+      if (tab === 'security') loadAdminSecurity();
     }
 
     function statCard(label, value, sub) {
@@ -853,7 +847,7 @@
         <div class="admin-stats-grid">
           ${statCard('Uptime', fmtUptime(d.server.uptimeSeconds), `since ${fmtClock(d.server.startTime)}`)}
           ${statCard('Version', escapeHtml(d.server.version || 'v?'), `port ${d.server.port}`)}
-          ${statCard('Auth', authBadge, 'password & passkeys')}
+          ${statCard('Auth', authBadge, 'passkeys')}
           ${statCard('Feed sources', feedCount, errorCount ? `${errorCount} with errors` : 'all healthy')}
           ${statCard('Cached items', itemCount, `${d.ml.tokenCount} learned tokens`)}
           ${statCard('Click events', d.db.clickEventCount, `retention ${d.ml.retentionDays} days`)}

@@ -16,15 +16,13 @@
 
   <div id="settingsPanel">
     <div id="authLoggedOut">
-      <label for="authPasswordInput">Admin password</label>
-      <div class="auth-password-row">
-        <input type="password" id="authPasswordInput" placeholder="Password" autocomplete="current-password">
-        <button type="button" id="togglePasswordBtn" class="auth-eye-btn" title="Show password" aria-label="Show password">&#128065;</button>
-      </div>
-      <label class="auth-remember"><input type="checkbox" id="authRememberInput" checked> Remember me</label>
       <div class="settings-actions">
-        <button id="passkeyLoginBtn" hidden>&#128273; Passkey</button>
-        <button id="loginBtn">Sign in</button>
+        <button id="passkeyLoginBtn" hidden>&#128273; Sign in with passkey</button>
+      </div>
+      <label for="enrollTokenInput">Enrollment token</label>
+      <input type="text" id="enrollTokenInput" placeholder="Enrollment token" autocomplete="off" spellcheck="false">
+      <div class="settings-actions">
+        <button id="enrollTokenBtn">&#128273; Enroll passkey</button>
       </div>
     </div>
     <div id="authLoggedIn" hidden>

@@ -18,29 +18,6 @@ if [ -z "$1" ]; then
   exit 1
 fi
 
-# Admin password is loaded from a dedicated env file on the host (not from
-# shell rc files or CI). Keep it out of the repository and out of the shell.
-ENV_FILE="$HOME/dashboard.env"
-if [ ! -f "$ENV_FILE" ]; then
-  echo "Error: $ENV_FILE not found. Create it on the host:"
-  echo "  install -m 600 /dev/null $ENV_FILE"
-  echo "  echo 'DASHBOARD_ADMIN_PASSWORD=<value>' >> $ENV_FILE"
-  exit 1
-fi
-
-# Warn (don't fail) if the file is readable by group/other
-if [ "$(stat -c %a "$ENV_FILE" 2>/dev/null)" != "600" ]; then
-  echo "Warning: $ENV_FILE permissions are not 600; run: chmod 600 $ENV_FILE"
-fi
-
-# Fail fast if the password is missing/empty: without it (and without enrolled
-# passkeys) the backend starts fail-closed and NOBODY can log in.
-if ! grep -qE '^DASHBOARD_ADMIN_PASSWORD=.+' "$ENV_FILE"; then
-  echo "Error: $ENV_FILE exists but has no non-empty DASHBOARD_ADMIN_PASSWORD="
-  echo "       Adding a line like: DASHBOARD_ADMIN_PASSWORD='value'"
-  exit 1
-fi
-
 if [ ! -f "config.yaml" ]; then
   echo "Error: config.yaml not found in $(pwd)"
   echo "Place your configuration at ./config.yaml on the host before deploying"
@@ -86,10 +63,8 @@ services:
       - "8080:8080"
     environment:
       - DASHBOARD_VERSION=${DASHBOARD_VERSION}
-    env_file:
-      - "${ENV_FILE}"
     volumes:
-      - "$(pwd)/config.yaml:/home/config.yaml:ro"
+      - "$(pwd)/config.yaml:/home/config.yaml"
       - "$(pwd)/data:/home/data"
     networks:
       - mynet

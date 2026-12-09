@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -13,7 +12,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -24,20 +22,17 @@ import (
 )
 
 // ============================================================================
-// Session & passkey authentication.
+// Session & passkey authentication (passkey-only).
 //
-// Replaces the old HMAC request-signing scheme:
-//   - POST /api/auth/login  sets an HttpOnly session cookie
-//   - WebAuthn passkeys can be enrolled (from an authenticated session) and
-//     used to log in without a password
+//   - WebAuthn passkeys are the only way to log in; a successful assertion
+//     sets an HttpOnly session cookie
+//   - The first passkey is provisioned with a one-time enrollment token from
+//     the CLI (`dashboard-backend admin init` / `admin reset`, see cli.go);
+//     further passkeys can be enrolled from an authenticated session
 //   - /api/admin/* and /api/feedback require a valid session
 //
-// The admin password is read from the DASHBOARD_ADMIN_PASSWORD environment
-// variable. If it is unset, password login is disabled (fail-closed); enrolled
-// passkeys still work.
-//
-// Session policy: 12h idle, 7d absolute (30d when "remember me" is ticked).
-// Login attempts are rate-limited to 3/min per /8 IPv4 CIDR.
+// Session policy: 12h idle, 7d absolute. Login attempts are rate-limited
+// to 3/min per /8 IPv4 CIDR.
 // ============================================================================
 
 const (
@@ -46,6 +41,9 @@ const (
 	sessionAbsTTL     = 7 * 24 * time.Hour
 	sessionRememberTTL = 30 * 24 * time.Hour
 	challengeTTL      = 5 * time.Minute
+
+	// enrollmentTokenTTL is how long a CLI-issued enrollment token stays valid.
+	enrollmentTokenTTL = 5 * time.Minute
 )
 
 var (
@@ -92,6 +90,10 @@ func InitAuth(dbPath string) error {
 		CREATE TABLE IF NOT EXISTS auth_meta (
 			key   TEXT PRIMARY KEY,
 			value TEXT NOT NULL
+		);
+		CREATE TABLE IF NOT EXISTS enrollment_tokens (
+			token_hash TEXT PRIMARY KEY,
+			expires_at DATETIME NOT NULL
 		);
 	`
 	if _, err := authDB.Exec(schema); err != nil {
@@ -206,10 +208,6 @@ func deleteCredential(idHex string) error {
 // Helpers
 // ============================================================================
 
-func adminPasswordConfigured() bool {
-	return os.Getenv("DASHBOARD_ADMIN_PASSWORD") != ""
-}
-
 func hasPasskeys() bool {
 	var n int
 	authDB.QueryRow(`SELECT COUNT(*) FROM auth_credentials`).Scan(&n)
@@ -269,6 +267,57 @@ func writeAuthJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(v)
+}
+
+// ============================================================================
+// Enrollment tokens
+//
+// Single-use tokens that authorize passkey enrollment without any existing
+// credential. They are issued only by the CLI (`admin init` / `admin reset`,
+// see cli.go) and stored as SHA-256 hashes; the plaintext is printed once.
+// ============================================================================
+
+func enrollmentTokenHash(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+// IssueEnrollmentToken mints a fresh single-use enrollment token and returns
+// it in plaintext.
+func IssueEnrollmentToken() (string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	token := hex.EncodeToString(buf)
+	now := time.Now()
+	authDB.Exec(`DELETE FROM enrollment_tokens WHERE expires_at < ?`, now)
+	_, err := authDB.Exec(
+		`INSERT INTO enrollment_tokens (token_hash, expires_at) VALUES (?, ?)`,
+		enrollmentTokenHash(token), now.Add(enrollmentTokenTTL),
+	)
+	return token, err
+}
+
+// enrollmentTokenValid reports whether the token exists and has not expired.
+// It does not consume the token.
+func enrollmentTokenValid(token string) bool {
+	var n int
+	authDB.QueryRow(`SELECT COUNT(*) FROM enrollment_tokens WHERE token_hash=? AND expires_at>?`,
+		enrollmentTokenHash(token), time.Now()).Scan(&n)
+	return n > 0
+}
+
+// consumeEnrollmentToken deletes the token inside the given transaction and
+// reports whether it was valid. Single-use is enforced by the DELETE itself.
+func consumeEnrollmentToken(tx *sql.Tx, token string) bool {
+	res, err := tx.Exec(`DELETE FROM enrollment_tokens WHERE token_hash=? AND expires_at>?`,
+		enrollmentTokenHash(token), time.Now())
+	if err != nil {
+		return false
+	}
+	n, _ := res.RowsAffected()
+	return n == 1
 }
 
 // ============================================================================
@@ -390,42 +439,6 @@ func RequireSession(next http.Handler) http.Handler {
 // ============================================================================
 // HTTP handlers
 // ============================================================================
-
-// HandleAuthLogin authenticates with the admin password and sets a session
-// cookie. Rate limited to 3 attempts/min per /8 CIDR.
-func HandleAuthLogin(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if !rateLimiter.IsAllowedInWindow("login:"+cidrKey(GetClientIP(r)), 3, time.Minute) {
-		writeAuthJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many attempts"})
-		return
-	}
-
-	var req struct {
-		Password string `json:"password"`
-		Remember bool   `json:"remember"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
-		writeAuthJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request"})
-		return
-	}
-
-	expected := os.Getenv("DASHBOARD_ADMIN_PASSWORD")
-	if expected == "" || subtle.ConstantTimeCompare([]byte(req.Password), []byte(expected)) != 1 {
-		log.Printf("WARNING: failed admin login from %s", GetClientIP(r))
-		writeAuthJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid credentials"})
-		return
-	}
-
-	if err := createSession(w, r, req.Remember); err != nil {
-		log.Printf("Failed to create session: %v", err)
-		writeAuthJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
-		return
-	}
-	writeAuthJSON(w, http.StatusOK, map[string]any{"status": "authenticated"})
-}
 
 // HandleAuthLogout destroys the current session and clears the cookie.
 func HandleAuthLogout(w http.ResponseWriter, r *http.Request) {
@@ -572,12 +585,9 @@ func listPasskeys(w http.ResponseWriter) {
 // WebAuthn handlers
 // ============================================================================
 
-// HandlePasskeyRegisterBegin starts passkey enrollment (session required).
-func HandlePasskeyRegisterBegin(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
+// startRegistration issues WebAuthn registration options for the admin user
+// and stores the session under a fresh challenge id.
+func startRegistration(w http.ResponseWriter, r *http.Request) {
 	user, err := loadAdminUser()
 	if err != nil {
 		writeAuthJSON(w, http.StatusInternalServerError, map[string]string{"error": "user load failed"})
@@ -611,6 +621,125 @@ func HandlePasskeyRegisterBegin(w http.ResponseWriter, r *http.Request) {
 		"challengeId": challengeID,
 		"publicKey":   options,
 	})
+}
+
+// HandlePasskeyRegisterBegin starts passkey enrollment from an authenticated
+// session.
+func HandlePasskeyRegisterBegin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	startRegistration(w, r)
+}
+
+// HandleEnrollBegin starts passkey enrollment authorized by a one-time
+// enrollment token (initial provisioning / post-reset re-enrollment).
+func HandleEnrollBegin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !rateLimiter.IsAllowedInWindow("login:"+cidrKey(GetClientIP(r)), 3, time.Minute) {
+		writeAuthJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many attempts"})
+		return
+	}
+	var req struct {
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil || !enrollmentTokenValid(req.Token) {
+		writeAuthJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid or expired token"})
+		return
+	}
+	startRegistration(w, r)
+}
+
+// HandleEnrollFinish completes token-authorized enrollment. The token is
+// consumed atomically together with the credential insert, and a session
+// cookie is set so the admin is signed in right away.
+func HandleEnrollFinish(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !rateLimiter.IsAllowedInWindow("login:"+cidrKey(GetClientIP(r)), 3, time.Minute) {
+		writeAuthJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many attempts"})
+		return
+	}
+	var req struct {
+		Token       string          `json:"token"`
+		ChallengeID string          `json:"challengeId"`
+		Credential  json.RawMessage `json:"credential"`
+		Name        string          `json:"name"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil || !enrollmentTokenValid(req.Token) {
+		writeAuthJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid or expired token"})
+		return
+	}
+	session, ok := consumeChallenge(req.ChallengeID)
+	if !ok {
+		writeAuthJSON(w, http.StatusBadRequest, map[string]string{"error": "challenge expired or unknown"})
+		return
+	}
+
+	user, err := loadAdminUser()
+	if err != nil {
+		writeAuthJSON(w, http.StatusInternalServerError, map[string]string{"error": "user load failed"})
+		return
+	}
+	finishReq := &http.Request{
+		Method: http.MethodPost,
+		Body:   io.NopCloser(bytes.NewReader(req.Credential)),
+	}
+	cred, err := webauthnSvc.FinishRegistration(user, session, finishReq)
+	if err != nil {
+		log.Printf("Enrollment finish failed: %v", err)
+		writeAuthJSON(w, http.StatusBadRequest, map[string]string{"error": "registration rejected"})
+		return
+	}
+
+	name := truncate(strings.TrimSpace(req.Name), 64)
+	if name == "" {
+		name = "Passkey " + time.Now().Format("2006-01-02 15:04")
+	}
+
+	// Consume the token and store the credential in one transaction so a
+	// single token yields exactly one passkey.
+	tx, err := authDB.Begin()
+	if err != nil {
+		writeAuthJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	if !consumeEnrollmentToken(tx, req.Token) {
+		tx.Rollback()
+		writeAuthJSON(w, http.StatusUnauthorized, map[string]string{"error": "token already used"})
+		return
+	}
+	credJSON, err := json.Marshal(cred)
+	if err != nil {
+		tx.Rollback()
+		writeAuthJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO auth_credentials (cred_id, cred_json, name, created_at) VALUES (?, ?, ?, ?)`,
+		hex.EncodeToString(cred.ID), string(credJSON), name, time.Now(),
+	); err != nil {
+		tx.Rollback()
+		writeAuthJSON(w, http.StatusInternalServerError, map[string]string{"error": "save failed"})
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		writeAuthJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+
+	log.Printf("Passkey enrolled via token: %s from %s", name, GetClientIP(r))
+	if err := createSession(w, r, false); err != nil {
+		writeAuthJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	writeAuthJSON(w, http.StatusOK, map[string]any{"status": "enrolled", "name": name})
 }
 
 // HandlePasskeyRegisterFinish completes passkey enrollment (session required).
