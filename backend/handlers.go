@@ -153,5 +153,11 @@ func HandleFrontend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if r.URL.Path == "/icon-192.png" || r.URL.Path == "/icon-512.png" {
+		w.Header().Set("Content-Type", "image/png")
+		http.ServeFile(w, r, filepath.Join(frontendDir, filepath.Base(r.URL.Path)))
+		return
+	}
+
 	http.NotFound(w, r)
 }

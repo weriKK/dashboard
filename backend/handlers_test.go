@@ -198,6 +198,8 @@ func TestHandleFrontendServesPWAAssets(t *testing.T) {
 		{"/manifest.json", "application/manifest+json"},
 		{"/sw.js", "application/javascript"},
 		{"/icon.svg", "image/svg+xml"},
+		{"/icon-192.png", "image/png"},
+		{"/icon-512.png", "image/png"},
 		{"/index.html", "text/html"},
 	}
 	for _, tc := range cases {
