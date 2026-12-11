@@ -16,6 +16,13 @@ import (
 func main() {
 	backend.AppVersion = os.Getenv("DASHBOARD_VERSION")
 
+	// Local-testing auth bypass: skips passkey/session checks entirely.
+	// Never set this in production deploys.
+	if os.Getenv("DASHBOARD_DEV_AUTH") == "1" {
+		backend.EnableDevAuth()
+		log.Printf("WARNING: DASHBOARD_DEV_AUTH=1 — auth bypassed for local testing")
+	}
+
 	// Load configuration
 	if err := backend.LoadConfig(); err != nil {
 		log.Fatalf("Failed to load configuration: %v", err)
@@ -145,6 +152,7 @@ func main() {
 	mux.Handle("/api/admin/feeds/save", adminWrap(http.HandlerFunc(backend.HandleAdminFeedSave)))
 	mux.Handle("/api/admin/feeds/delete", adminWrap(http.HandlerFunc(backend.HandleAdminFeedDelete)))
 	mux.Handle("/api/admin/feeds/toggle", adminWrap(http.HandlerFunc(backend.HandleAdminFeedToggle)))
+	mux.Handle("/api/admin/metrics", adminWrap(http.HandlerFunc(backend.HandleMetrics)))
 
 	// Serve frontend
 	mux.HandleFunc("/", backend.HandleFrontend)
@@ -154,9 +162,9 @@ func main() {
 	log.Printf("Starting server on %s", addr)
 	srv := &http.Server{
 		Addr: addr,
-		// Security headers wrap the entire mux so every response
-		// (API, frontend, 404s, errors) carries them.
-		Handler:           backend.SecurityHeadersMiddleware(mux),
+		// Observability wraps the security-headers-wrapped mux so every
+		// response (API, frontend, 404s, errors) is logged and counted.
+		Handler:           backend.ObserveMiddleware(backend.SecurityHeadersMiddleware(mux)),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 

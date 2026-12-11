@@ -377,6 +377,15 @@ func consumeEnrollmentToken(tx *sql.Tx, token string) bool {
 // Sessions
 // ============================================================================
 
+// devAuthEnabled bypasses passkey/session checks for local testing. It is
+// turned on only via the DASHBOARD_DEV_AUTH=1 environment variable (see
+// main.go); production deploys never set it, so every request still needs a
+// real session.
+var devAuthEnabled bool
+
+// EnableDevAuth turns on the local-testing auth bypass.
+func EnableDevAuth() { devAuthEnabled = true }
+
 type authSession struct {
 	tokenHash  string
 	created    time.Time
@@ -432,6 +441,17 @@ func truncate(s string, n int) string {
 }
 
 func sessionFromRequest(r *http.Request) *authSession {
+	if devAuthEnabled {
+		now := time.Now()
+		return &authSession{
+			tokenHash: "dev-bypass",
+			created:   now,
+			lastSeen:  now,
+			expiresAt: now.Add(365 * 24 * time.Hour),
+			userAgent: "dev-auth-bypass",
+			ip:        "127.0.0.1",
+		}
+	}
 	cookie, err := r.Cookie(sessionCookieName)
 	if err != nil || cookie.Value == "" {
 		return nil
@@ -887,6 +907,7 @@ func FeedbackGate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if sessionFromRequest(r) == nil {
 			log.Printf("WARNING: unsigned click report ignored from %s", GetClientIP(r))
+			MetricsClick(false)
 			writeAuthJSON(w, http.StatusOK, map[string]string{"status": "ignored"})
 			return
 		}

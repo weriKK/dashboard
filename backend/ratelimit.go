@@ -88,6 +88,7 @@ func RateLimitMiddleware(handler http.Handler, requestsPerMinute int) http.Handl
 		clientIP := GetClientIP(r)
 
 		if !rateLimiter.IsAllowed(clientIP, requestsPerMinute) {
+			MetricsRateLimited()
 			w.Header().Set("Retry-After", "60")
 			http.Error(w, "Rate limit exceeded", http.StatusTooManyRequests)
 			return

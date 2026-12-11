@@ -101,8 +101,13 @@ func FetchFeedAsync(category string, source FeedSource, failMsg string) {
 	go func() {
 		fetchMu := getFeedFetchMu(feedCacheKey(category, source.Name))
 		fetchMu.Lock()
-		_, err := FetchFeed(context.Background(), source, category)
+		entry, err := FetchFeed(context.Background(), source, category)
 		fetchMu.Unlock()
+		itemCount := 0
+		if entry != nil {
+			itemCount = len(entry.Items)
+		}
+		MetricsFeedFetch(err == nil, itemCount)
 		if err != nil {
 			log.Printf("%s: %v", failMsg, err)
 		}

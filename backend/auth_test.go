@@ -356,3 +356,43 @@ func TestRunAdminCLI(t *testing.T) {
 	}
 	CloseAuth()
 }
+
+func TestDevAuthBypass(t *testing.T) {
+	tmpDir := t.TempDir()
+	if err := InitAuth(filepath.Join(tmpDir, "auth_dev.db")); err != nil {
+		t.Fatalf("InitAuth: %v", err)
+	}
+	defer CloseAuth()
+
+	// Without the bypass, an unauthenticated request is rejected.
+	rec := httptest.NewRecorder()
+	RequireSession(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/x", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without session, got %d", rec.Code)
+	}
+
+	// With the bypass on, the same request passes and the session endpoint
+	// reports authenticated.
+	EnableDevAuth()
+	defer func() { devAuthEnabled = false }()
+
+	rec = httptest.NewRecorder()
+	RequireSession(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/x", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 with dev auth, got %d", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	HandleAuthSession(rec, httptest.NewRequest(http.MethodGet, "/api/auth/session", nil))
+	var sess struct {
+		Authenticated bool `json:"authenticated"`
+	}
+	json.Unmarshal(rec.Body.Bytes(), &sess)
+	if !sess.Authenticated {
+		t.Fatal("expected authenticated=true with dev auth")
+	}
+}

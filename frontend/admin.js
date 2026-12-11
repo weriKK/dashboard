@@ -116,6 +116,7 @@
         // Don't re-render while the user is filling in the add/edit feed form
         if (!adminFeedFormState) renderAdmin();
         if (adminActiveTab === 'security') loadAdminSecurity();
+        if (adminActiveTab === 'metrics') loadAdminMetrics();
         adminLastUpdated.textContent = `updated ${new Date().toLocaleTimeString()}`;
       } catch (err) {
         if (err.message === 'UNAUTHORIZED') {
@@ -150,6 +151,7 @@
       // Fetch fresh passkey/session data on tab open; renderAdmin shows the
       // cached snapshot until loadAdminSecurity re-renders with live data.
       if (tab === 'security') loadAdminSecurity();
+      if (tab === 'metrics') loadAdminMetrics();
     }
 
     function statCard(label, value, sub) {
@@ -424,12 +426,69 @@
       `;
     }
 
+    // ================= METRICS TAB =================
+
+    let adminMetricsData = null;
+
+    async function loadAdminMetrics() {
+      try {
+        adminMetricsData = await adminFetch('/api/admin/metrics');
+      } catch (err) {
+        if (err.message !== 'UNAUTHORIZED') {
+          setAdminStatus(`Failed to load metrics: ${err.message}`, 'error');
+        }
+        return;
+      }
+      if (adminActiveTab === 'metrics') adminBody.innerHTML = renderMetrics();
+    }
+
+    function fmtMillis(ms) {
+      if (!ms) return '—';
+      return ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${ms.toFixed(1)}ms`;
+    }
+
+    function renderMetrics() {
+      const m = adminMetricsData;
+      if (!m) return '<div class="admin-loading">Loading metrics...</div>';
+
+      const totalRequests = m.routes.reduce((s, r) => s + r.count, 0);
+      const totalErrors = m.routes.reduce((s, r) => s + r.errors, 0);
+      const routes = [...m.routes].sort((a, b) => b.count - a.count);
+      const routeRows = routes.map(r => `<tr>
+        <td class="admin-token">${escapeHtml(r.route)}</td>
+        <td class="admin-num">${r.count}</td>
+        <td class="admin-num">${r.errors || '—'}</td>
+        <td class="admin-num">${fmtMillis(r.avgMillis)}</td>
+        <td class="admin-num">${fmtMillis(r.maxMillis)}</td>
+      </tr>`).join('');
+
+      return `
+        <div class="admin-stats-grid">
+          ${statCard('Requests served', totalRequests, `${totalErrors} server errors`)}
+          ${statCard('Rate-limit hits', m.rateLimited, 'requests rejected (429)')}
+          ${statCard('Feed fetches', m.feeds.fetches, `${m.feeds.errors} failed`)}
+          ${statCard('Items parsed', m.feeds.itemsParsed, `avg ${m.feeds.avgItemsPerOk} per successful fetch`)}
+          ${statCard('Clicks recorded', m.clicks.recorded, `${m.clicks.ignored} unsigned ignored`)}
+          ${statCard('Uptime', fmtUptime(m.uptimeSeconds), 'since process start')}
+        </div>
+        <p class="admin-prefs-hint">Counters are process-local and reset on restart. Request logs go to the container logs (one line per request; health probes excluded).</p>
+        <h3 class="admin-section-title">Per-route latency</h3>
+        ${routes.length ? `<table class="admin-table">
+          <thead><tr><th>Route</th><th>Requests</th><th>5xx</th><th>Avg</th><th>Max</th></tr></thead>
+          <tbody>${routeRows}</tbody></table>` : '<div class="admin-empty">No requests recorded yet.</div>'}
+        <div class="admin-actions-row">
+          <button id="adminMetricsRefreshBtn" class="admin-btn">&#10227; Reload metrics</button>
+        </div>
+      `;
+    }
+
     function renderAdmin() {
       if (!adminData) return;
       adminVersion.textContent = adminData.server.version ? `· ${adminData.server.version}` : '';
       if (adminActiveTab === 'overview') adminBody.innerHTML = renderOverview();
       else if (adminActiveTab === 'feeds') adminBody.innerHTML = renderFeeds();
       else if (adminActiveTab === 'ml') adminBody.innerHTML = renderML();
+      else if (adminActiveTab === 'metrics') adminBody.innerHTML = renderMetrics();
       else adminBody.innerHTML = renderSecurity();
 
       // Wire up per-tab controls
@@ -443,6 +502,9 @@
         });
       }
       if (adminActiveTab === 'security') wireSecurityControls();
+
+      const metricsRefreshBtn = document.getElementById('adminMetricsRefreshBtn');
+      if (metricsRefreshBtn) metricsRefreshBtn.addEventListener('click', loadAdminMetrics);
 
       const refreshAllBtn = document.getElementById('adminRefreshAllBtn');
       if (refreshAllBtn) {

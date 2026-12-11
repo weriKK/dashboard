@@ -80,6 +80,8 @@ func HandleClickFeedback(w http.ResponseWriter, r *http.Request) {
 
 	if err := SaveClickEvent(feedback); err != nil {
 		log.Printf("Failed to persist click feedback: %v", err)
+	} else {
+		MetricsClick(true)
 	}
 
 	log.Printf("Recorded click feedback: %s", feedback.ItemTitle)
