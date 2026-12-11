@@ -222,6 +222,15 @@ func TestGetClientIP(t *testing.T) {
 		t.Errorf("GetClientIP = %q, want XFF", got)
 	}
 
+	// A proxy that forwards a literal placeholder must not poison the result.
+	req = httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("X-Forwarded-For", "{remote_ip}")
+	req.Header.Set("X-Real-IP", "3.3.3.3")
+	req.RemoteAddr = "9.9.9.9:1234"
+	if got := GetClientIP(req); got != "3.3.3.3" {
+		t.Errorf("GetClientIP with placeholder XFF = %q, want X-Real-IP fallback", got)
+	}
+
 	req = httptest.NewRequest(http.MethodGet, "/", nil)
 	req.Header.Set("X-Real-IP", "3.3.3.3")
 	if got := GetClientIP(req); got != "3.3.3.3" {

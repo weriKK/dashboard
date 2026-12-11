@@ -1,7 +1,9 @@
 package backend
 
 import (
+	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -22,15 +24,22 @@ var rateLimiter = &RateLimiter{
 	clients: make(map[string]*ClientRateLimit),
 }
 
-// GetClientIP extracts client IP from request
+// GetClientIP extracts client IP from request. Header values are validated
+// as IP addresses so a misconfigured proxy that forwards a literal
+// placeholder (e.g. "{remote_ip}") doesn't poison the result; we fall
+// through to the next source instead.
 func GetClientIP(r *http.Request) string {
 	// Check X-Forwarded-For first (proxy/reverse proxy)
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		return xff
+		if first := strings.TrimSpace(strings.Split(xff, ",")[0]); net.ParseIP(first) != nil {
+			return xff
+		}
 	}
 	// Check X-Real-IP
 	if xri := r.Header.Get("X-Real-IP"); xri != "" {
-		return xri
+		if net.ParseIP(strings.TrimSpace(xri)) != nil {
+			return xri
+		}
 	}
 	// Fall back to RemoteAddr
 	return r.RemoteAddr
