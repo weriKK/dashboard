@@ -187,7 +187,7 @@ func TestHandleFrontendUnknownPath(t *testing.T) {
 	}
 }
 
-func TestHandleFrontendServesPWAAssets(t *testing.T) {
+func TestHandleFrontendServesShell(t *testing.T) {
 	// frontendDir is "./frontend", relative to the process working
 	// directory; tests run from backend/, so move to the repo root.
 	t.Chdir("..")
@@ -195,11 +195,6 @@ func TestHandleFrontendServesPWAAssets(t *testing.T) {
 		path        string
 		contentType string
 	}{
-		{"/manifest.json", "application/manifest+json"},
-		{"/sw.js", "application/javascript"},
-		{"/icon.svg", "image/svg+xml"},
-		{"/icon-192.png", "image/png"},
-		{"/icon-512.png", "image/png"},
 		{"/index.html", "text/html"},
 	}
 	for _, tc := range cases {

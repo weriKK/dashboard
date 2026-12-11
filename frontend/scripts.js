@@ -472,16 +472,6 @@
       }
     });
 
-    // PWA: register the service worker at root scope so /sw.js controls the
-    // whole app (manifest start_url/scope are "/").
-    if ('serviceWorker' in navigator) {
-      window.addEventListener('load', () => {
-        navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch((err) => {
-          console.warn('Service worker registration failed', err);
-        });
-      });
-    }
-
     // Boot: render now and auto-refresh every 5 minutes. Kept here (rather
     // than in admin.js) so a failure in the admin wiring can never leave the
     // page stuck on the loading placeholder.
