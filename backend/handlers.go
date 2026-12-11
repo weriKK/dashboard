@@ -96,8 +96,9 @@ const frontendDir = "./frontend"
 
 // HandleFrontend serves the SPA and static assets (HTML/CSS/JS)
 func HandleFrontend(w http.ResponseWriter, r *http.Request) {
-	// Serve the main page at root
-	if r.URL.Path == "/" {
+	// Serve the main page at root and at /index.html (the service worker
+	// precaches both paths, so both must resolve).
+	if r.URL.Path == "/" || r.URL.Path == "/index.html" {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		http.ServeFile(w, r, filepath.Join(frontendDir, "index.html"))
 		return

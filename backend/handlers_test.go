@@ -64,6 +64,15 @@ func TestSecurityHeadersMiddleware(t *testing.T) {
 	if strings.Contains(rec.Header().Get("Content-Security-Policy"), "script-src 'self' 'unsafe-inline'") {
 		t.Error("script-src must not contain 'unsafe-inline'")
 	}
+	// Web fonts: styles.css @imports fonts.googleapis.com and the font
+	// files live on fonts.gstatic.com, so both must be allowed.
+	cspHeader := rec.Header().Get("Content-Security-Policy")
+	if !strings.Contains(cspHeader, "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com") {
+		t.Errorf("style-src must allow fonts.googleapis.com, got %q", cspHeader)
+	}
+	if !strings.Contains(cspHeader, "font-src 'self' https://fonts.gstatic.com") {
+		t.Errorf("font-src must allow fonts.gstatic.com, got %q", cspHeader)
+	}
 }
 
 // seedDashboardConfig installs a minimal in-memory feed config plus one
@@ -189,6 +198,7 @@ func TestHandleFrontendServesPWAAssets(t *testing.T) {
 		{"/manifest.json", "application/manifest+json"},
 		{"/sw.js", "application/javascript"},
 		{"/icon.svg", "image/svg+xml"},
+		{"/index.html", "text/html"},
 	}
 	for _, tc := range cases {
 		rec := httptest.NewRecorder()
