@@ -321,6 +321,9 @@
             <label>Site URL
               <input type="url" name="siteUrl" value="${escapeHtml(s.siteUrl || '')}" autocomplete="off" placeholder="https://example.com">
             </label>
+            <label>Refresh interval (minutes)
+              <input type="number" name="intervalMinutes" min="1" max="1440" step="1" value="${escapeHtml(s.intervalMinutes || '')}" autocomplete="off" placeholder="global default">
+            </label>
             ${s.mode === 'add' ? `<label>Category color
               <input type="color" name="color" value="${escapeHtml(s.color || '#4ba6cd')}">
             </label>` : ''}
@@ -353,7 +356,7 @@
           <td class="admin-num">${f.itemCount}</td>
           <td title="${escapeHtml(fmtClock(f.lastFetch))}">${fmtRelTime(f.lastFetch)}</td>
           <td title="${escapeHtml(fmtClock(f.nextRefresh))}">${fmtRelTime(f.nextRefresh)}</td>
-          <td class="admin-num">${f.intervalMinutes}m${f.hasETag ? ' <span class="admin-badge subtle" title="Conditional requests (ETag) active">ETag</span>' : ''}</td>
+          <td class="admin-num">${f.intervalMinutes}m${f.intervalOverride ? ' <span class="admin-badge subtle" title="Per-source interval override configured">override</span>' : ''}${f.hasETag ? ' <span class="admin-badge subtle" title="Conditional requests (ETag) active">ETag</span>' : ''}</td>
           <td>${status}</td>
           <td class="admin-row-actions">
             ${f.disabled ? '' : `<button class="admin-btn admin-btn-small" data-refresh-feed="${i}" title="Refresh this feed">&#10227;</button>`}
@@ -540,6 +543,7 @@
             siteUrl: String(fd.get('siteUrl') || '').trim(),
             oldName: String(fd.get('oldName') || '').trim(),
             color: String(fd.get('color') || '').trim(),
+            intervalMinutes: parseInt(fd.get('intervalMinutes'), 10) || 0,
           };
           if (!payload.category || !payload.name || !payload.url) {
             setAdminStatus('Category, name and feed URL are required', 'error');
@@ -559,7 +563,7 @@
             if (form) {
               for (const [key, value] of Object.entries(payload)) {
                 const input = feedForm.querySelector(`[name=${key}]`);
-                if (input) input.value = value;
+                if (input) input.value = (key === 'intervalMinutes' && !value) ? '' : value;
               }
             }
             if (err.message === 'UNAUTHORIZED') {
@@ -582,6 +586,7 @@
             url: feed.url,
             siteUrl: feed.siteUrl,
             color: feed.color,
+            intervalMinutes: feed.intervalOverride || '',
           };
           renderAdmin();
           const form = document.getElementById('adminFeedFormEl');

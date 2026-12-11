@@ -42,7 +42,7 @@ func InitFeedCache() {
 	feedFetchMu = make(map[string]*sync.Mutex)
 	for _, category := range Cfg.Feeds {
 		for _, source := range category.Sources {
-			FeedCache[feedCacheKey(category.Category, source.Name)] = newCacheEntry()
+			FeedCache[feedCacheKey(category.Category, source.Name)] = newCacheEntry(source)
 		}
 	}
 }

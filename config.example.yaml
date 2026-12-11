@@ -20,6 +20,9 @@ feeds:
       - name: "Reddit Games"
         url: "https://www.reddit.com/r/Games/.rss"
         siteUrl: "https://www.reddit.com/r/Games"
+        # Optional per-source refresh interval override in minutes.
+        # Omit (or set 0) to use the global refresh.intervalMinutes above.
+        intervalMinutes: 30
       - name: "MMO-Champion"
         url: "https://www.mmo-champion.com/feeds/"
         siteUrl: "https://www.mmo-champion.com"

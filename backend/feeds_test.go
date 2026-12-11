@@ -143,3 +143,73 @@ func TestFetchFeedSwapsPointerNotMutates(t *testing.T) {
 		t.Error("second fetch must swap in a new entry pointer, not reuse the old one")
 	}
 }
+
+// TestFeedSourceIntervalOverride verifies the per-source refresh interval
+// override at entry-creation time: a source with IntervalMinutes set gets
+// that entry interval, while 0 (or absent) falls back to the global
+// Cfg.Refresh.IntervalMinutes.
+func TestFeedSourceIntervalOverride(t *testing.T) {
+	setCfg(t, Config{Refresh: RefreshConfig{IntervalMinutes: 10, MaxIntervalMinutes: 60}})
+	resetFeedCache(t)
+
+	override := FeedSource{Name: "Override", URL: "http://example.invalid/override", IntervalMinutes: 30}
+	global := FeedSource{Name: "Global", URL: "http://example.invalid/global"}
+
+	if got := newCacheEntry(override).Interval; got != 30*time.Minute {
+		t.Errorf("override entry Interval = %v, want 30m", got)
+	}
+	if got := newCacheEntry(global).Interval; got != 10*time.Minute {
+		t.Errorf("global entry Interval = %v, want 10m (global fallback)", got)
+	}
+}
+
+// TestFetchFeedResetsToSourceIntervalOverride verifies FetchFeed resets the
+// entry interval to the source's effective interval after a successful
+// fetch: an override source ends up at its override, and a source without
+// one at the global interval, even when the prior entry was backed off.
+func TestFetchFeedResetsToSourceIntervalOverride(t *testing.T) {
+	setCfg(t, Config{Refresh: RefreshConfig{IntervalMinutes: 10, MaxIntervalMinutes: 60}})
+	resetFeedCache(t)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, testRSS, "Item", "1")
+	}))
+	defer server.Close()
+
+	overrideSource := FeedSource{Name: "Override", URL: server.URL, IntervalMinutes: 45}
+	globalSource := FeedSource{Name: "Global", URL: server.URL}
+
+	// Pre-seed both entries with a backed-off interval to prove the fetch
+	// reset replaces it rather than compounding on it.
+	backedOff := 50 * time.Minute
+	FeedCacheMu.Lock()
+	FeedCache[feedCacheKey("cat", "Override")] = &FeedCacheEntry{Items: []*FeedItem{}, Interval: backedOff, NextRefresh: time.Now().Add(backedOff)}
+	FeedCache[feedCacheKey("cat", "Global")] = &FeedCacheEntry{Items: []*FeedItem{}, Interval: backedOff, NextRefresh: time.Now().Add(backedOff)}
+	FeedCacheMu.Unlock()
+
+	entry, err := FetchFeed(context.Background(), overrideSource, "cat")
+	if err != nil {
+		t.Fatalf("fetch override source: %v", err)
+	}
+	if entry.Interval != 45*time.Minute {
+		t.Errorf("override entry Interval = %v, want 45m", entry.Interval)
+	}
+
+	entry, err = FetchFeed(context.Background(), globalSource, "cat")
+	if err != nil {
+		t.Fatalf("fetch global source: %v", err)
+	}
+	if entry.Interval != 10*time.Minute {
+		t.Errorf("global entry Interval = %v, want 10m (global fallback)", entry.Interval)
+	}
+
+	// The published cache entries must carry the same intervals.
+	FeedCacheMu.RLock()
+	defer FeedCacheMu.RUnlock()
+	if e := FeedCache[feedCacheKey("cat", "Override")]; e == nil || e.Interval != 45*time.Minute {
+		t.Errorf("cached override entry = %+v, want Interval 45m", e)
+	}
+	if e := FeedCache[feedCacheKey("cat", "Global")]; e == nil || e.Interval != 10*time.Minute {
+		t.Errorf("cached global entry = %+v, want Interval 10m", e)
+	}
+}

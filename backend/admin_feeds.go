@@ -52,6 +52,9 @@ type AdminFeedSaveRequest struct {
 	SiteURL  string `json:"siteUrl"`
 	// OldName identifies the source being edited (for renames). Empty = add new.
 	OldName string `json:"oldName"`
+	// IntervalMinutes is an optional per-source refresh interval override;
+	// 0 or absent means use the global refresh interval.
+	IntervalMinutes int `json:"intervalMinutes"`
 	// Color is only used when creating a new category.
 	Color string `json:"color"`
 }
@@ -89,6 +92,10 @@ func HandleAdminFeedSave(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "url must be a valid http(s) URL", http.StatusBadRequest)
 		return
 	}
+	if req.IntervalMinutes != 0 && (req.IntervalMinutes < 1 || req.IntervalMinutes > 1440) {
+		http.Error(w, "intervalMinutes must be 0 (global default) or between 1 and 1440", http.StatusBadRequest)
+		return
+	}
 
 	// Copy-on-write mutation; holds CfgMu, then the feed-cache locks
 	// (consistent order: CfgMu before feedFetchMu/FeedCacheMu).
@@ -118,7 +125,7 @@ func HandleAdminFeedSave(w http.ResponseWriter, r *http.Request) {
 		oldCacheKey = feedCacheKey(req.Category, req.OldName)
 	}
 
-	newSource := FeedSource{Name: req.Name, URL: req.URL, Site: req.SiteURL}
+	newSource := FeedSource{Name: req.Name, URL: req.URL, Site: req.SiteURL, IntervalMinutes: req.IntervalMinutes}
 
 	if catIdx == -1 {
 		// Create new category
@@ -180,7 +187,7 @@ func HandleAdminFeedSave(w http.ResponseWriter, r *http.Request) {
 		delete(FeedCache, oldCacheKey)
 	}
 	if _, exists := FeedCache[newCacheKey]; !exists {
-		FeedCache[newCacheKey] = newCacheEntry()
+		FeedCache[newCacheKey] = newCacheEntry(newSource)
 	}
 	FeedCacheMu.Unlock()
 	for i := len(fetchMus) - 1; i >= 0; i-- {
@@ -332,7 +339,7 @@ func HandleAdminFeedToggle(w http.ResponseWriter, r *http.Request) {
 		fetchMu.Unlock()
 	} else {
 		// Resumed: make sure a cache entry exists and fetch right away
-		getOrCreateCacheEntry(cacheKey)
+		getOrCreateCacheEntry(cacheKey, toggled)
 
 		FetchFeedAsync(req.Category, toggled, fmt.Sprintf("Admin: fetch after resume failed for %s", req.Name))
 	}

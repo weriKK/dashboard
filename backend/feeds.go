@@ -41,14 +41,24 @@ func feedCacheKey(category, source string) string {
 	return fmt.Sprintf("%s:%s", category, source)
 }
 
-// newCacheEntry creates an empty cache entry with the default refresh
-// interval. Callers must hold FeedCacheMu when inserting it into FeedCache
-// (use storeCacheEntry).
-func newCacheEntry() *FeedCacheEntry {
+// effectiveIntervalMinutes returns the refresh interval for a source in
+// minutes: the per-source override when set (> 0), otherwise the global
+// Cfg.Refresh.IntervalMinutes.
+func effectiveIntervalMinutes(source FeedSource) int {
+	if source.IntervalMinutes > 0 {
+		return source.IntervalMinutes
+	}
+	return Cfg.Refresh.IntervalMinutes
+}
+
+// newCacheEntry creates an empty cache entry with the source's effective
+// refresh interval. Callers must hold FeedCacheMu when inserting it into
+// FeedCache (use storeCacheEntry).
+func newCacheEntry(source FeedSource) *FeedCacheEntry {
 	return &FeedCacheEntry{
 		Items:       []*FeedItem{},
 		NextRefresh: time.Now(),
-		Interval:    time.Duration(Cfg.Refresh.IntervalMinutes) * time.Minute,
+		Interval:    time.Duration(effectiveIntervalMinutes(source)) * time.Minute,
 	}
 }
 
@@ -79,14 +89,14 @@ func storeCacheEntry(cacheKey string, entry *FeedCacheEntry) {
 }
 
 // getOrCreateCacheEntry returns the entry for cacheKey, defensively creating
-// it when it is missing (e.g. the feed was paused/deleted via admin between
-// a config snapshot and this lookup).
-func getOrCreateCacheEntry(cacheKey string) *FeedCacheEntry {
+// it (with the source's effective interval) when it is missing (e.g. the feed
+// was paused/deleted via admin between a config snapshot and this lookup).
+func getOrCreateCacheEntry(cacheKey string, source FeedSource) *FeedCacheEntry {
 	FeedCacheMu.RLock()
 	entry := FeedCache[cacheKey]
 	FeedCacheMu.RUnlock()
 	if entry == nil {
-		entry = newCacheEntry()
+		entry = newCacheEntry(source)
 		storeCacheEntry(cacheKey, entry)
 	}
 	return entry
@@ -128,7 +138,7 @@ func FetchFeedAsync(category string, source FeedSource, failMsg string) {
 // LastModified, NextRefresh, and Items race-free for readers).
 func FetchFeed(ctx context.Context, source FeedSource, category string) (*FeedCacheEntry, error) {
 	cacheKey := feedCacheKey(category, source.Name)
-	entry := getOrCreateCacheEntry(cacheKey)
+	entry := getOrCreateCacheEntry(cacheKey, source)
 	// Work on a private copy; the published entry is never mutated in place.
 	work := *entry
 	client := defaultFeedClient
@@ -193,8 +203,8 @@ func FetchFeed(ctx context.Context, source FeedSource, category string) (*FeedCa
 				return
 			}
 
-			// Reset to default interval on successful fetch
-			work.Interval = time.Duration(Cfg.Refresh.IntervalMinutes) * time.Minute
+			// Reset to the source's effective interval on successful fetch
+			work.Interval = time.Duration(effectiveIntervalMinutes(source)) * time.Minute
 
 			// Update cache headers
 			if etag := resp.Header.Get("ETag"); etag != "" {
@@ -301,7 +311,7 @@ func RefreshFeedsWorker(ctx context.Context) {
 					fetchMu.Lock()
 					// Entry may have been removed (e.g. feed paused/deleted via
 					// admin before this snapshot); recreate it defensively.
-					entry := getOrCreateCacheEntry(cacheKey)
+					entry := getOrCreateCacheEntry(cacheKey, source)
 					due := now.After(entry.NextRefresh)
 					var err error
 					if due {

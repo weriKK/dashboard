@@ -31,15 +31,18 @@ type AdminServerInfo struct {
 }
 
 type AdminFeedInfo struct {
-	Category          string `json:"category"`
-	Color             string `json:"color"`
-	Source            string `json:"source"`
-	SiteURL           string `json:"siteUrl"`
-	URL               string `json:"url"`
-	ItemCount         int    `json:"itemCount"`
-	LastFetch         string `json:"lastFetch"`
-	NextRefresh       string `json:"nextRefresh"`
-	IntervalMinutes   int    `json:"intervalMinutes"`
+	Category        string `json:"category"`
+	Color           string `json:"color"`
+	Source          string `json:"source"`
+	SiteURL         string `json:"siteUrl"`
+	URL             string `json:"url"`
+	ItemCount       int    `json:"itemCount"`
+	LastFetch       string `json:"lastFetch"`
+	NextRefresh     string `json:"nextRefresh"`
+	IntervalMinutes int    `json:"intervalMinutes"`
+	// IntervalOverride is the configured per-source refresh interval
+	// override in minutes (0 = uses the global refresh interval).
+	IntervalOverride  int    `json:"intervalOverride"`
 	HasETag           bool   `json:"hasETag"`
 	LastError         string `json:"lastError"`
 	ConsecutiveErrors int    `json:"consecutiveErrors"`
@@ -124,12 +127,13 @@ func getAdminFeedInfos() []AdminFeedInfo {
 		for _, source := range category.Sources {
 			cacheKey := feedCacheKey(category.Category, source.Name)
 			info := AdminFeedInfo{
-				Category: category.Category,
-				Color:    category.Color,
-				Source:   source.Name,
-				SiteURL:  source.Site,
-				URL:      source.URL,
-				Disabled: source.Disabled,
+				Category:         category.Category,
+				Color:            category.Color,
+				Source:           source.Name,
+				SiteURL:          source.Site,
+				URL:              source.URL,
+				Disabled:         source.Disabled,
+				IntervalOverride: source.IntervalMinutes,
 			}
 			if entry, ok := FeedCache[cacheKey]; ok {
 				info.ItemCount = len(entry.Items)

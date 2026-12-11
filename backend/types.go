@@ -31,6 +31,9 @@ type FeedSource struct {
 	Name string `yaml:"name"`
 	URL  string `yaml:"url"`
 	Site string `yaml:"siteUrl" json:"siteUrl"`
+	// IntervalMinutes is an optional per-source refresh interval override;
+	// 0 or absent means use the global Cfg.Refresh.IntervalMinutes.
+	IntervalMinutes int `yaml:"intervalMinutes,omitempty"`
 	// Disabled marks a feed as temporarily paused: it stays in the config,
 	// but is neither fetched by the backend nor shown on the dashboard.
 	Disabled bool `yaml:"disabled,omitempty"`

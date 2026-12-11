@@ -95,7 +95,8 @@ func TestFeedCacheKey(t *testing.T) {
 
 func TestNewCacheEntryUsesCfgInterval(t *testing.T) {
 	setCfg(t, Config{Refresh: RefreshConfig{IntervalMinutes: 7}})
-	entry := newCacheEntry()
+	// A source without an override falls back to the global interval.
+	entry := newCacheEntry(FeedSource{Name: "Global", URL: "http://example.invalid/feed"})
 	if entry.Interval != 7*time.Minute {
 		t.Errorf("Interval = %v, want %v", entry.Interval, 7*time.Minute)
 	}
