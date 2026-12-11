@@ -127,5 +127,23 @@ func HandleFrontend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if r.URL.Path == "/manifest.json" {
+		w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
+		http.ServeFile(w, r, filepath.Join(frontendDir, "manifest.json"))
+		return
+	}
+
+	if r.URL.Path == "/sw.js" {
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		http.ServeFile(w, r, filepath.Join(frontendDir, "sw.js"))
+		return
+	}
+
+	if r.URL.Path == "/icon.svg" {
+		w.Header().Set("Content-Type", "image/svg+xml")
+		http.ServeFile(w, r, filepath.Join(frontendDir, "icon.svg"))
+		return
+	}
+
 	http.NotFound(w, r)
 }

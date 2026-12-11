@@ -1,0 +1,17 @@
+{
+  "name": "Personal Dashboard",
+  "short_name": "Dashboard",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#33363d",
+  "background_color": "#2a2a2f",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "type": "image/svg+xml",
+      "sizes": "any",
+      "purpose": "any"
+    }
+  ]
+}

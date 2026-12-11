@@ -178,6 +178,33 @@ func TestHandleFrontendUnknownPath(t *testing.T) {
 	}
 }
 
+func TestHandleFrontendServesPWAAssets(t *testing.T) {
+	// frontendDir is "./frontend", relative to the process working
+	// directory; tests run from backend/, so move to the repo root.
+	t.Chdir("..")
+	cases := []struct {
+		path        string
+		contentType string
+	}{
+		{"/manifest.json", "application/manifest+json"},
+		{"/sw.js", "application/javascript"},
+		{"/icon.svg", "image/svg+xml"},
+	}
+	for _, tc := range cases {
+		rec := httptest.NewRecorder()
+		HandleFrontend(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if rec.Code != http.StatusOK {
+			t.Errorf("%s: status = %d, want 200", tc.path, rec.Code)
+		}
+		if got := rec.Header().Get("Content-Type"); !strings.HasPrefix(got, tc.contentType) {
+			t.Errorf("%s: Content-Type = %q, want prefix %q", tc.path, got, tc.contentType)
+		}
+		if rec.Body.Len() == 0 {
+			t.Errorf("%s: empty body", tc.path)
+		}
+	}
+}
+
 func keysOf(m map[string]any) []string {
 	out := make([]string, 0, len(m))
 	for k := range m {
