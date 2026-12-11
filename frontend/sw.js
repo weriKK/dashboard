@@ -37,15 +37,17 @@ self.addEventListener('install', (event) => {
 });
 
 self.addEventListener('activate', (event) => {
+  let removed = 0;
   event.waitUntil(
     caches
       .keys()
       .then((keys) => {
         const stale = keys.filter((key) => key !== CACHE_NAME);
-        return Promise.all(stale.map((key) => caches.delete(key))).then(() => stale.length);
+        removed = stale.length;
+        return Promise.all(stale.map((key) => caches.delete(key)));
       })
-      .then((removed) => self.clients.claim())
-      .then((removed) => {
+      .then(() => self.clients.claim())
+      .then(() => {
         // If we just purged older caches, reload open pages once so they
         // stop serving the stale shell. Guarded by `removed` so this never
         // loops: the next activate finds nothing stale and does nothing.
