@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"os"
 	"path/filepath"
 	"time"
 )
@@ -97,10 +98,16 @@ const frontendDir = "./frontend"
 // HandleFrontend serves the SPA and static assets (HTML/CSS/JS)
 func HandleFrontend(w http.ResponseWriter, r *http.Request) {
 	// Serve the main page at root and at /index.html (the service worker
-	// precaches both paths, so both must resolve).
+	// precaches both paths, so both must resolve). http.ServeFile would
+	// 301-redirect /index.html to ./, so the bytes are written directly.
 	if r.URL.Path == "/" || r.URL.Path == "/index.html" {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		http.ServeFile(w, r, filepath.Join(frontendDir, "index.html"))
+		data, err := os.ReadFile(filepath.Join(frontendDir, "index.html"))
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(data)
 		return
 	}
 
