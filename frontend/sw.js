@@ -1,13 +1,18 @@
 // Service worker for the Personal Dashboard PWA.
 //
 // Caching policy:
-//   - Static shell (index, css, js, manifest, icon): cache-first.
+//   - Static shell (index, css, js, manifest, icons): cache-first.
 //   - /api/dashboard: network-first with cache fallback when offline.
+//   - /sw.js: always network (never cache the worker itself).
 //   - Everything else (/api/auth/*, /api/feedback, /api/admin/*,
 //     /api/healthz, /api/metrics, and all non-GET requests): straight to
 //     the network, never cached.
+//
+// Self-heal: when a new worker activates and removes older caches, it
+// reloads every open client once so the page picks up the fresh shell
+// instead of lingering on a stale cached copy.
 
-const CACHE_NAME = 'dashboard-v2';
+const CACHE_NAME = 'dashboard-v3';
 
 const PRECACHE_URLS = [
   '/',
@@ -18,6 +23,8 @@ const PRECACHE_URLS = [
   '/auth.js',
   '/manifest.json',
   '/icon.svg',
+  '/icon-192.png',
+  '/icon-512.png',
 ];
 
 self.addEventListener('install', (event) => {
@@ -33,10 +40,21 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches
       .keys()
-      .then((keys) =>
-        Promise.all(keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key)))
-      )
-      .then(() => self.clients.claim())
+      .then((keys) => {
+        const stale = keys.filter((key) => key !== CACHE_NAME);
+        return Promise.all(stale.map((key) => caches.delete(key))).then(() => stale.length);
+      })
+      .then((removed) => self.clients.claim())
+      .then((removed) => {
+        // If we just purged older caches, reload open pages once so they
+        // stop serving the stale shell. Guarded by `removed` so this never
+        // loops: the next activate finds nothing stale and does nothing.
+        if (removed > 0) {
+          return self.clients.matchAll({ type: 'window' }).then((clients) =>
+            Promise.all(clients.map((client) => client.navigate(client.url)))
+          );
+        }
+      })
   );
 });
 
@@ -50,6 +68,11 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) {
+    return;
+  }
+
+  // Never cache the worker itself so updates always propagate.
+  if (url.pathname === '/sw.js') {
     return;
   }
 
