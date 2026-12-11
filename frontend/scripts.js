@@ -481,3 +481,22 @@
         });
       });
     }
+
+    // Boot: render now and auto-refresh every 5 minutes. Kept here (rather
+    // than in admin.js) so a failure in the admin wiring can never leave the
+    // page stuck on the loading placeholder.
+    renderDashboard();
+    setInterval(renderDashboard, 5 * 60 * 1000);
+
+    // Watchdog: if we're still on the loading placeholder after 8s (e.g. the
+    // fetch hangs or this script never finished evaluating), surface a visible
+    // error instead of spinning forever.
+    setTimeout(() => {
+      if (lastDashboardData) return;
+      const loading = layout.querySelector('.loading');
+      if (!loading) return;
+      loading.innerHTML =
+        '<div class="loading-error">Dashboard didn\'t load. ' +
+        'Check your connection, then reload the page.' +
+        '<br/><small>Open the browser console for details.</small></div>';
+    }, 8000);

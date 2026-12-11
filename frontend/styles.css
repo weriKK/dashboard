@@ -639,6 +639,14 @@
       color: #9e9e9e;
     }
 
+    .loading-error {
+      color: #ff9b9b;
+    }
+
+    .loading-error small {
+      color: #9e9e9e;
+    }
+
     .error {
       color: #ff9b9b;
       padding: 10px;

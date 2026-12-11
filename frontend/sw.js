@@ -7,7 +7,7 @@
 //     /api/healthz, /api/metrics, and all non-GET requests): straight to
 //     the network, never cached.
 
-const CACHE_NAME = 'dashboard-v1';
+const CACHE_NAME = 'dashboard-v2';
 
 const PRECACHE_URLS = [
   '/',

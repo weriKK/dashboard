@@ -645,8 +645,7 @@
       btn.addEventListener('click', () => switchAdminTab(btn.getAttribute('data-tab')));
     });
 
-    // Initial load and auto-refresh every 5 minutes
+    // Initial auth state; the dashboard boot lives in scripts.js so a
+    // failure in this admin wiring can't leave the page stuck loading.
     renderVersionBadge('');
-    renderDashboard();
     refreshAuthState();
-    setInterval(renderDashboard, 5 * 60 * 1000);
