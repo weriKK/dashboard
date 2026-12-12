@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // initTempAuth opens a fresh auth store in t.TempDir(), independent of the
@@ -394,5 +395,64 @@ func TestDevAuthBypass(t *testing.T) {
 	json.Unmarshal(rec.Body.Bytes(), &sess)
 	if !sess.Authenticated {
 		t.Fatal("expected authenticated=true with dev auth")
+	}
+}
+
+// B18 regression lock: pruneExpiredSessions must delete sessions past the
+// absolute remember-TTL expiry or idle beyond sessionIdleTTL, keep fresh
+// sessions, and leave recently-expired-but-recently-seen sessions to the
+// lazy per-request cleanup in sessionFromRequest.
+func TestPruneExpiredSessions(t *testing.T) {
+	initTempAuth(t)
+
+	now := time.Now()
+	insert := func(hash string, created, lastSeen, expiresAt time.Time) {
+		t.Helper()
+		if _, err := authDB.Exec(
+			`INSERT INTO auth_sessions (token_hash, created_at, last_seen, expires_at, user_agent, ip)
+			 VALUES (?, ?, ?, ?, '', '')`,
+			hash, created, lastSeen, expiresAt); err != nil {
+			t.Fatalf("insert session %s: %v", hash, err)
+		}
+	}
+	insert("fresh", now, now, now.Add(sessionAbsTTL))
+	// "expired" is past the absolute remember-TTL cutoff (30d), so the bulk
+	// sweep must delete it even though it was seen recently.
+	insert("expired", now.Add(-2*sessionAbsTTL), now, now.Add(-31*24*time.Hour))
+	insert("idle", now.Add(-2*sessionIdleTTL), now.Add(-13*time.Hour), now.Add(sessionAbsTTL))
+	insert("recently-expired", now.Add(-2*sessionAbsTTL), now, now.Add(-time.Hour))
+
+	pruneExpiredSessions()
+
+	rows, err := authDB.Query(`SELECT token_hash FROM auth_sessions`)
+	if err != nil {
+		t.Fatalf("query sessions: %v", err)
+	}
+	defer rows.Close()
+	var survivors []string
+	for rows.Next() {
+		var hash string
+		if err := rows.Scan(&hash); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		survivors = append(survivors, hash)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows: %v", err)
+	}
+
+	// "expired" (past the 30d cutoff) and "idle" are swept; "fresh" survives.
+	// "recently-expired" also survives the bulk sweep because its expires_at
+	// is newer than the remember-TTL cutoff — it is removed lazily on the
+	// next request.
+	if len(survivors) != 2 {
+		t.Fatalf("survivors = %v, want [fresh recently-expired]", survivors)
+	}
+	seen := map[string]bool{}
+	for _, h := range survivors {
+		seen[h] = true
+	}
+	if !seen["fresh"] || !seen["recently-expired"] {
+		t.Errorf("survivors = %v, want fresh and recently-expired", survivors)
 	}
 }
