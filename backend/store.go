@@ -13,7 +13,10 @@ import (
 )
 
 var (
-	db            *sql.DB
+	db *sql.DB
+	// TokenWeights is the in-memory source of truth for token ranking.
+	// TokenWeightMu guards it and must stay short-held: never hold it
+	// across disk or network I/O (same rule as FeedCacheMu in types.go).
 	TokenWeights  map[string]float64
 	TokenWeightMu sync.RWMutex
 )
@@ -63,6 +66,11 @@ func createTables() error {
 // clicked within this window (impatient double-clicks, re-reports).
 const clickDedupWindow = 24 * time.Hour
 
+// decaySkipWindowDays skips decay for tokens whose weight was updated within
+// the last 12 hours: their weight was just set by a click or an earlier
+// decay pass, so re-decaying it in the same hour would double-apply.
+const decaySkipWindowDays = 0.5
+
 // SaveClickEvent persists a single click event and updates token weights.
 // The event is always recorded, but weights are only updated the first time
 // an item is clicked within clickDedupWindow to prevent one misclick from
@@ -100,17 +108,22 @@ func SaveClickEvent(feedback ClickFeedback) error {
 	// Each token gets an equal share of the click weight
 	weightPerToken := Cfg.ML.ClickWeight / float64(len(tokens))
 
+	// Accumulate in memory under the lock, then persist outside it: the
+	// disk write must not block dashboard reads (TokenWeightMu is short-held).
 	TokenWeightMu.Lock()
-	defer TokenWeightMu.Unlock()
-
 	for _, token := range tokens {
 		TokenWeights[token] += weightPerToken
+	}
+	TokenWeightMu.Unlock()
 
+	// Persist the increment rather than the absolute weight, so a concurrent
+	// click or decay pass cannot overwrite this write with a stale value.
+	now := time.Now()
+	for _, token := range tokens {
 		_, err := db.Exec(
 			`INSERT INTO token_weights (token, weight, updated_at) VALUES (?, ?, ?)
-			 ON CONFLICT(token) DO UPDATE SET weight = ?, updated_at = ?`,
-			token, TokenWeights[token], time.Now(),
-			TokenWeights[token], time.Now(),
+			 ON CONFLICT(token) DO UPDATE SET weight = weight + ?, updated_at = ?`,
+			token, weightPerToken, now, weightPerToken, now,
 		)
 		if err != nil {
 			log.Printf("Failed to save token weight for %q: %v", token, err)
@@ -149,8 +162,8 @@ func LoadTokenWeights() error {
 }
 
 // ApplyTokenDecay multiplies all token weights by the decay factor and persists them.
-// Call this once per scoring pass (e.g. on each dashboard request is too frequent;
-// a daily or hourly schedule is better — but for simplicity we run it at startup).
+// Call this on a schedule, not per request: main.go runs it once at startup
+// and then hourly (see the decay ticker in main.go).
 func ApplyTokenDecay() error {
 	decay := Cfg.ML.TokenDecayPerDay
 	if decay <= 0 || decay >= 1 {
@@ -192,7 +205,7 @@ func ApplyTokenDecay() error {
 
 	for _, e := range entries {
 		daysSinceUpdate := now.Sub(e.updatedAt).Hours() / 24
-		if daysSinceUpdate < 0.5 {
+		if daysSinceUpdate < decaySkipWindowDays {
 			continue // skip very recent entries
 		}
 		decayed := e.weight * math.Pow(decay, daysSinceUpdate)
@@ -230,6 +243,10 @@ func CountClickEvents() (int64, error) {
 	return count, err
 }
 
+// AdminRecentClicksDefault is the number of recent click events the admin
+// status endpoint reports (used by getAdminDBInfo in admin.go).
+const AdminRecentClicksDefault = 20
+
 // RecentClickEvents returns the most recent click events, newest first
 func RecentClickEvents(limit int) ([]AdminClickEvent, error) {
 	rows, err := db.Query(
@@ -252,6 +269,10 @@ func RecentClickEvents(limit int) ([]AdminClickEvent, error) {
 	}
 	return events, rows.Err()
 }
+
+// AdminTopTokensDefault is the number of tokens the admin status endpoint
+// reports (used by getAdminMLInfo in admin.go).
+const AdminTopTokensDefault = 25
 
 // TopTokens returns the highest-weighted tokens, descending by weight.
 // Caller must hold TokenWeightMu (at least read lock).

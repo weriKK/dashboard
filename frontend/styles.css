@@ -1,32 +1,17 @@
     @import url('https://fonts.googleapis.com/css2?family=Lato:wght@300;400;600;700&family=Atkinson+Hyperlegible:wght@400;600;700&family=Source+Sans+3:wght@400;600;700&display=swap');
 
-    /* ===== COLOR PALETTE & TYPOGRAPHY ===== */
-    /* Modify these values to change the entire dashboard appearance */
+    /* ===== THEME TOKENS ===== */
+    /* Theming surface: accent color, typography, and the z-index scale.
+       Most rule-level colors are hardcoded per rule; change them at the rule. */
     :root {
-      /* Primary Colors */
-      --bg-primary: #33363d;
-      --bg-card: #2a2a2f;
-      --bg-hover: rgba(0, 0, 0, 0.1);
-      --bg-panel: #33363d;
-
-      /* Text Colors */
-      --text-primary: #ffffff;
-      --text-secondary: #b8d4e8;
-      --text-muted: #9e9e9e;
-
-      /* Border Colors */
-      --border-primary: rgba(75, 166, 205, 0.3);
-      --border-card: rgba(75, 166, 205, 0.2);
-
-      /* Accent Colors */
+      /* Accent color; overridden inline per feed card by scripts.js */
       --accent: #4ba6cd;
-      --accent-bright: #4ba6cd;
-      --accent-soft: rgba(75, 166, 205, 0.16);
 
-      /* Dropdown Colors */
-      --dropdown-bg: #2a2a2f;
-      --dropdown-border: rgba(75, 166, 205, 0.2);
-      --dropdown-text: #ffffff;
+      /* Z-index scale: gear/badge < tooltip < settings panel < overlays */
+      --z-gear: 999;
+      --z-tooltip: 1000;
+      --z-panel: 9999;
+      --z-overlay: 10000;
 
       /* Typography */
       --font-family: 'Lato', 'Atkinson Hyperlegible', 'Source Sans 3', -apple-system, system-ui, 'Segoe UI', sans-serif;
@@ -214,7 +199,7 @@
       background: #2a2a2f;
       border: 1px solid rgba(255, 255, 255, 0.08);
       color: #ffffff;
-      font-size: 12px;
+      font-size: 13px;
       border-radius: 4px;
       padding: 4px 8px;
       outline: none;
@@ -250,7 +235,7 @@
       padding: 0;
       line-height: 1;
       transition: opacity 0.2s ease;
-      z-index: 999;
+      z-index: var(--z-gear);
     }
 
     #versionBadge {
@@ -266,7 +251,7 @@
       letter-spacing: 0.02em;
       opacity: 0.15;
       line-height: 1;
-      z-index: 999;
+      z-index: var(--z-gear);
       user-select: none;
       pointer-events: none;
     }
@@ -287,7 +272,7 @@
       border: 1px solid rgba(255, 255, 255, 0.08);
       border-radius: 6px;
       padding: 16px;
-      z-index: 9999;
+      z-index: var(--z-panel);
       width: 480px;
       max-width: calc(100vw - 28px);
       display: none;
@@ -351,17 +336,6 @@
       margin-top: 8px;
       font-size: 13px;
       min-height: 1.2em;
-    }
-
-    .card-header::before {
-      content: "";
-      position: absolute;
-      left: 0;
-      top: 0;
-      bottom: 0;
-      width: 0;
-      border-top-left-radius: 0;
-      background: transparent;
     }
 
     .card-controls {
@@ -545,10 +519,6 @@
       color: var(--accent);
     }
 
-    .feed-count-select {
-      font-size: 13px;
-    }
-
     .item-header {
       display: flex;
       justify-content: space-between;
@@ -606,10 +576,9 @@
       font-weight: normal;
       font-size: 11px;
       white-space: nowrap;
-      z-index: 1000;
+      z-index: var(--z-tooltip);
       border: 1px solid #555;
       pointer-events: none;
-      opacity: 1 !important;
       bottom: 125%;
       left: 50%;
       transform: translateX(-50%);
@@ -660,7 +629,7 @@
       top: 60px;
       left: 50%;
       transform: translateX(-50%);
-      z-index: 10000;
+      z-index: var(--z-overlay);
       max-width: 600px;
       background: #33363d;
       border: 1px solid #9e6b6b;
@@ -754,7 +723,7 @@
       position: fixed;
       inset: 0;
       background: rgba(0, 0, 0, 0.65);
-      z-index: 10000;
+      z-index: var(--z-overlay);
       display: flex;
       align-items: flex-start;
       justify-content: center;
@@ -1058,7 +1027,8 @@
       cursor: help;
     }
 
-    .admin-badge.warn {
+    .admin-badge.warn,
+    .admin-badge.paused {
       background: rgba(255, 199, 95, 0.12);
       color: #ffc75f;
     }
@@ -1190,8 +1160,6 @@
 
     /* ===== ADMIN PAUSED FEEDS ===== */
     .admin-badge.paused {
-      background: rgba(255, 199, 95, 0.12);
-      color: #ffc75f;
       cursor: help;
     }
 

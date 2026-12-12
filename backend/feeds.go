@@ -16,15 +16,31 @@ import (
 )
 
 var (
-	defaultFeedClient = &http.Client{Timeout: 20 * time.Second}
+	defaultFeedClient = &http.Client{Timeout: feedClientTimeout}
 	redditFeedClient  = &http.Client{
-		Timeout: 20 * time.Second,
+		Timeout: feedClientTimeout,
 		Transport: &http.Transport{
 			ForceAttemptHTTP2: false,
 			TLSNextProto:      map[string]func(string, *tls.Conn) http.RoundTripper{},
 		},
 	}
 )
+
+// feedClientTimeout caps a single feed HTTP request.
+const feedClientTimeout = 20 * time.Second
+
+// feedRetryBackoffs are the sleeps between fetch attempts inside FetchFeed.
+var feedRetryBackoffs = []time.Duration{1 * time.Second, 3 * time.Second, 9 * time.Second}
+
+// appCtx is the context that background feed fetches derive from. It defaults
+// to context.Background(); main wires the shutdown-aware signal context in via
+// SetAppContext before starting workers, so SIGINT/SIGTERM aborts in-flight
+// background fetches instead of leaving them running past shutdown.
+var appCtx = context.Background()
+
+// SetAppContext sets the context that background feed fetches derive from.
+// Call once at startup, before workers and the HTTP server start.
+func SetAppContext(ctx context.Context) { appCtx = ctx }
 
 func isRedditFeedURL(rawURL string) bool {
 	parsed, err := url.Parse(rawURL)
@@ -111,7 +127,7 @@ func FetchFeedAsync(category string, source FeedSource, failMsg string) {
 	go func() {
 		fetchMu := getFeedFetchMu(feedCacheKey(category, source.Name))
 		fetchMu.Lock()
-		entry, err := FetchFeed(context.Background(), source, category)
+		entry, err := FetchFeed(appCtx, source, category)
 		fetchMu.Unlock()
 		itemCount := 0
 		if entry != nil {
@@ -146,7 +162,7 @@ func FetchFeed(ctx context.Context, source FeedSource, category string) (*FeedCa
 		client = redditFeedClient
 	}
 
-	backoffs := []time.Duration{1 * time.Second, 3 * time.Second, 9 * time.Second}
+	backoffs := feedRetryBackoffs
 
 	var lastErr error
 	for attempt := 0; attempt < len(backoffs); attempt++ {

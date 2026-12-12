@@ -1,182 +1,183 @@
-    // ================= AUTHENTICATION =================
-    // Passkey-only, session-cookie based. Login and enrollment happen in the
-    // settings panel; the cookie is HttpOnly so no secret lives in JS storage.
+(function () {
+  'use strict';
 
-    const authState = { authenticated: false, hasPasskeys: false };
+  window.Dashboard = window.Dashboard || {};
+  const D = window.Dashboard;
 
-    const settingsPanel = document.getElementById('settingsPanel');
-    const settingsStatus = document.getElementById('settingsStatus');
+  // auth.js loads first (index.html), so it owns the API base; scripts.js
+  // and admin.js consume it from the namespace.
+  const API_BASE = window.location.origin;
+  D.API_BASE = API_BASE;
+
+  const STATUS_TIMEOUT_MS = 3000;
+  const STATUS_ERROR_COLOR = '#ff6b6b';
+  const STATUS_OK_COLOR = '#9ee7ff';
+
+  // Single source of truth for auth state (shared with admin.js via namespace)
+  const authState = {
+    authenticated: false,
+    hasPasskeys: false,
+    // Set when /api/auth/session could not be reached; the last known
+    // authenticated/hasPasskeys values are kept so a transport blip never
+    // silently signs the user out of the UI.
+    loadError: false,
+  };
+  D.authState = authState;
+
+  // Settings panel
+  const settingsGear = document.getElementById('settingsGear');
+  const settingsPanel = document.getElementById('settingsPanel');
+  const settingsClose = document.getElementById('settingsClose');
+  const settingsStatus = document.getElementById('settingsStatus');
+  D.settingsPanel = settingsPanel;
+
+  settingsGear.addEventListener('click', () => {
+    settingsPanel.hidden = !settingsPanel.hidden;
+    if (!settingsPanel.hidden) refreshAuthState();
+  });
+
+  settingsClose.addEventListener('click', () => {
+    settingsPanel.hidden = true;
+  });
+
+  // Render auth UI
+  function renderAuthUi() {
     const authLoggedOut = document.getElementById('authLoggedOut');
     const authLoggedIn = document.getElementById('authLoggedIn');
     const passkeyLoginBtn = document.getElementById('passkeyLoginBtn');
-    const enrollTokenInput = document.getElementById('enrollTokenInput');
+    const authStatus = document.getElementById('authStatus');
 
-    function setSettingsStatus(text, kind) {
-      settingsStatus.textContent = text;
-      settingsStatus.style.color = kind === 'error' ? '#ff6b6b' : '#9ee7ff';
-      if (text) setTimeout(() => { settingsStatus.textContent = ''; }, 3000);
+    authLoggedOut.hidden = authState.authenticated;
+    authLoggedIn.hidden = !authState.authenticated;
+    passkeyLoginBtn.hidden = !authState.hasPasskeys;
+    authStatus.textContent = authState.authenticated
+      ? 'Signed in'
+      : (authState.hasPasskeys ? 'Signed out (passkeys available)' : 'Signed out');
+
+    // Keep the open admin console in sync with the session (hook registered
+    // by admin.js; no direct reference to admin.js internals here).
+    if (authState.authenticated && D.syncAdminConsole) {
+      D.syncAdminConsole();
     }
+  }
 
-    function renderAuthUi() {
-      authLoggedOut.hidden = authState.authenticated;
-      authLoggedIn.hidden = !authState.authenticated;
-      passkeyLoginBtn.hidden = !authState.hasPasskeys;
-      if (authState.authenticated && typeof adminData !== 'undefined') {
-        // keep admin console in sync if it is open
-        const overlay = document.getElementById('adminOverlay');
-        if (overlay && !overlay.hidden && !adminData) loadAdminData();
-      }
+  function setSettingsStatus(text, kind) {
+    settingsStatus.textContent = text;
+    settingsStatus.style.color = kind === 'error' ? STATUS_ERROR_COLOR : STATUS_OK_COLOR;
+    if (text) setTimeout(() => { settingsStatus.textContent = ''; }, STATUS_TIMEOUT_MS);
+  }
+
+  // Refresh auth state from the server
+  async function refreshAuthState() {
+    try {
+      const resp = await fetch(`${API_BASE}/api/auth/session`, { credentials: 'include' });
+      const data = await resp.json();
+      authState.authenticated = !!data.authenticated;
+      authState.hasPasskeys = !!data.hasPasskeys;
+      authState.loadError = false;
+    } catch (e) {
+      // Transport failure only: keep the last known state and flag the error
+      // instead of flipping to signed-out on a network blip.
+      authState.loadError = true;
+      console.warn('Auth state refresh failed; keeping prior state', e);
+      return;
     }
+    renderAuthUi();
+  }
+  D.refreshAuthState = refreshAuthState;
 
-    async function refreshAuthState() {
-      try {
-        const resp = await fetch(`${API_BASE}/api/auth/session`, { credentials: 'include' });
-        const data = await resp.json();
-        authState.authenticated = !!data.authenticated;
-        authState.hasPasskeys = !!data.hasPasskeys;
-      } catch (e) {
-        authState.authenticated = false;
-        authState.hasPasskeys = false;
-      }
-      renderAuthUi();
+  // Logout
+  async function logout() {
+    try {
+      await fetch(`${API_BASE}/api/auth/logout`, { method: 'POST', credentials: 'include' });
+    } catch {
+      // ignore network errors on logout
     }
+    if (D.onSignedOut) D.onSignedOut();
+    await refreshAuthState();
+    setSettingsStatus('Signed out', 'ok');
+  }
 
-    async function logout() {
-      try {
-        await fetch(`${API_BASE}/api/auth/logout`, { method: 'POST', credentials: 'include' });
-      } catch (e) { /* ignore */ }
-      adminData = null;
+  document.getElementById('logoutBtn').addEventListener('click', logout);
+
+  // Base64url helpers for WebAuthn
+  function b64urlToBuffer(b64url) {
+    const pad = '='.repeat((4 - b64url.length % 4) % 4);
+    const base64 = (b64url + pad).replace(/-/g, '+').replace(/_/g, '/');
+    const raw = atob(base64);
+    const buf = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) buf[i] = raw.charCodeAt(i);
+    return buf;
+  }
+
+  function bufferToB64url(buf) {
+    const bytes = new Uint8Array(buf);
+    let str = '';
+    for (let i = 0; i < bytes.length; i++) str += String.fromCharCode(bytes[i]);
+    return btoa(str).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  function toPublicKeyOptions(opts) {
+    return {
+      ...opts,
+      challenge: b64urlToBuffer(opts.challenge),
+      user: opts.user ? {
+        ...opts.user,
+        id: b64urlToBuffer(opts.user.id),
+      } : undefined,
+      excludeCredentials: opts.excludeCredentials
+        ? opts.excludeCredentials.map(c => ({ ...c, id: b64urlToBuffer(c.id) }))
+        : undefined,
+    };
+  }
+  D.toPublicKeyOptions = toPublicKeyOptions;
+
+  function credentialToJSON(cred) {
+    return {
+      id: bufferToB64url(cred.id),
+      rawId: bufferToB64url(cred.rawId),
+      type: cred.type,
+      response: {
+        clientDataJSON: bufferToB64url(cred.response.clientDataJSON),
+        attestationObject: bufferToB64url(cred.response.attestationObject),
+        authenticatorData: bufferToB64url(cred.response.authenticatorData),
+        userHandle: cred.response.userHandle ? bufferToB64url(cred.response.userHandle) : undefined,
+      },
+    };
+  }
+  D.credentialToJSON = credentialToJSON;
+
+  // Passkey login
+  async function passkeyLogin() {
+    const authStatus = document.getElementById('authStatus');
+    authStatus.textContent = 'Signing in...';
+    try {
+      const optsResp = await fetch(`${API_BASE}/api/auth/passkey/login/options`, {
+        method: 'POST',
+        credentials: 'include',
+      });
+      const opts = await optsResp.json();
+      const cred = await navigator.credentials.get({
+        publicKey: toPublicKeyOptions(opts.publicKey),
+      });
+      const body = credentialToJSON(cred);
+      const verifyResp = await fetch(`${API_BASE}/api/auth/passkey/login`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (!verifyResp.ok) throw new Error('Verification failed');
       await refreshAuthState();
-      setSettingsStatus('Signed out', 'ok');
+      setSettingsStatus('Signed in with passkey', 'ok');
+    } catch (e) {
+      authStatus.textContent = 'Sign-in failed: ' + e.message;
+      setSettingsStatus('Sign-in failed: ' + e.message, 'error');
     }
+  }
 
-    document.getElementById('settingsGear').addEventListener('click', () => {
-      settingsPanel.classList.toggle('visible');
-      if (settingsPanel.classList.contains('visible')) {
-        refreshAuthState();
-        if (!authState.authenticated && authState.hasPasskeys) passkeyLoginBtn.focus();
-      }
-    });
+  document.getElementById('passkeyLoginBtn').addEventListener('click', passkeyLogin);
 
-    document.getElementById('logoutBtn').addEventListener('click', logout);
-    passkeyLoginBtn.addEventListener('click', () => passkeyLogin(setSettingsStatus));
-
-    // Passkey enrollment authorized by a one-time enrollment token.
-    document.getElementById('enrollTokenBtn').addEventListener('click', async () => {
-      const token = enrollTokenInput.value.trim();
-      if (!token) { setSettingsStatus('Paste the enrollment token first', 'error'); return; }
-      try {
-        const beginResp = await fetch(`${API_BASE}/api/auth/enroll/begin`, {
-          method: 'POST', credentials: 'include',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ token }),
-        });
-        if (beginResp.status === 429) { setSettingsStatus('Too many attempts — wait a minute', 'error'); return; }
-        if (!beginResp.ok) { setSettingsStatus('Invalid or expired token', 'error'); return; }
-        const begin = await beginResp.json();
-        const cred = await navigator.credentials.create({ publicKey: toPublicKeyOptions(begin.publicKey) });
-        const finishResp = await fetch(`${API_BASE}/api/auth/enroll/finish`, {
-          method: 'POST', credentials: 'include',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ token, challengeId: begin.challengeId, credential: credentialToJSON(cred) }),
-        });
-        if (!finishResp.ok) { setSettingsStatus('Enrollment rejected — token may be used up', 'error'); return; }
-        enrollTokenInput.value = '';
-        await refreshAuthState();
-        setSettingsStatus('✓ Passkey enrolled — signed in', 'ok');
-      } catch (e) {
-        setSettingsStatus('Enrollment failed: ' + e.message, 'error');
-      }
-    });
-
-    // Close panel
-    document.getElementById('closeBtnSettings').addEventListener('click', () => {
-      settingsPanel.classList.remove('visible');
-    });
-
-    // Close panel/overlay on Escape
-    document.addEventListener('keydown', (e) => {
-      if (e.code !== 'Escape') return;
-      const overlay = document.getElementById('adminOverlay');
-      if (overlay && !overlay.hidden) {
-        overlay.hidden = true;
-        return;
-      }
-      if (settingsPanel.classList.contains('visible')) {
-        settingsPanel.classList.remove('visible');
-      }
-    });
-
-    // ================= WEBAUTHN HELPERS =================
-
-    function b64urlToBuffer(b64url) {
-      const pad = b64url + '='.repeat((4 - (b64url.length % 4)) % 4);
-      const bin = atob(pad.replace(/-/g, '+').replace(/_/g, '/'));
-      const buf = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
-      return buf.buffer;
-    }
-
-    function bufferToB64url(buffer) {
-      const bytes = new Uint8Array(buffer);
-      let bin = '';
-      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-      return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-    }
-
-    // Convert server-published PublicKey credential options (base64url strings)
-    // into the ArrayBuffer form navigator.credentials expects.
-    function toPublicKeyOptions(options) {
-      // Server sends the full { publicKey: {...} } envelope; unwrap if present.
-      const pk = JSON.parse(JSON.stringify(options.publicKey || options));
-      pk.challenge = b64urlToBuffer(pk.challenge);
-      if (pk.user) pk.user.id = b64urlToBuffer(pk.user.id);
-      for (const listName of ['excludeCredentials', 'allowCredentials']) {
-        if (Array.isArray(pk[listName])) {
-          pk[listName] = pk[listName].map(c => ({ ...c, id: b64urlToBuffer(c.id) }));
-        }
-      }
-      return pk;
-    }
-
-    // Convert a navigator.credentials result into the JSON shape the server
-    // (go-webauthn) expects.
-    function credentialToJSON(cred) {
-      const resp = cred.response;
-      const out = {
-        id: cred.id,
-        rawId: bufferToB64url(cred.rawId),
-        type: cred.type,
-        clientExtensionResults: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {},
-        response: {},
-      };
-      if (cred.authenticatorAttachment) out.authenticatorAttachment = cred.authenticatorAttachment;
-      if (resp.clientDataJSON) out.response.clientDataJSON = bufferToB64url(resp.clientDataJSON);
-      if (resp.attestationObject) out.response.attestationObject = bufferToB64url(resp.attestationObject);
-      if (resp.authenticatorData) out.response.authenticatorData = bufferToB64url(resp.authenticatorData);
-      if (resp.signature) out.response.signature = bufferToB64url(resp.signature);
-      if (resp.userHandle) out.response.userHandle = bufferToB64url(resp.userHandle);
-      return out;
-    }
-
-    async function passkeyLogin(setStatus) {
-      try {
-        const beginResp = await fetch(`${API_BASE}/api/auth/passkey/login/begin`, {
-          method: 'POST', credentials: 'include',
-          headers: { 'Content-Type': 'application/json' }, body: '{}',
-        });
-        if (!beginResp.ok) { setStatus('Passkey login not available', 'error'); return; }
-        const begin = await beginResp.json();
-        const cred = await navigator.credentials.get({ publicKey: toPublicKeyOptions(begin.publicKey) });
-        const finishResp = await fetch(`${API_BASE}/api/auth/passkey/login/finish`, {
-          method: 'POST', credentials: 'include',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ challengeId: begin.challengeId, credential: credentialToJSON(cred) }),
-        });
-        if (!finishResp.ok) { setStatus('Passkey rejected', 'error'); return; }
-        await refreshAuthState();
-        setStatus('✓ Signed in with passkey', 'ok');
-      } catch (e) {
-        setStatus('Passkey login failed: ' + e.message, 'error');
-      }
-    }
+  // Initial auth state load
+  refreshAuthState();
+})();

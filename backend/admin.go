@@ -1,8 +1,10 @@
 package backend
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"runtime"
@@ -84,7 +86,7 @@ type AdminRuntimeInfo struct {
 }
 
 // HandleAdminStatus returns a snapshot of all internal state for the admin console.
-// Protected by HMAC middleware in main.go.
+// Protected by the RequireSession session middleware (see auth_sessions.go).
 func HandleAdminStatus(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
@@ -165,7 +167,7 @@ func getAdminMLInfo() AdminMLInfo {
 
 	TokenWeightMu.RLock()
 	info.TokenCount = len(TokenWeights)
-	info.TopTokens = TopTokens(25)
+	info.TopTokens = TopTokens(AdminTopTokensDefault)
 	TokenWeightMu.RUnlock()
 
 	return info
@@ -176,7 +178,7 @@ func getAdminDBInfo() AdminDBInfo {
 	if n, err := CountClickEvents(); err == nil {
 		info.ClickEventCount = n
 	}
-	if events, err := RecentClickEvents(20); err == nil {
+	if events, err := RecentClickEvents(AdminRecentClicksDefault); err == nil {
 		info.RecentClicks = events
 	}
 	return info
@@ -189,6 +191,9 @@ type AdminRefreshRequest struct {
 	Source   string `json:"source"`
 }
 
+// refreshRequestMaxBytes caps the optional refresh request body.
+const refreshRequestMaxBytes = 4096
+
 // HandleAdminRefresh triggers an immediate feed refresh (single feed or all).
 // The fetch happens in the background; the endpoint returns immediately.
 func HandleAdminRefresh(w http.ResponseWriter, r *http.Request) {
@@ -197,9 +202,15 @@ func HandleAdminRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req AdminRefreshRequest
-	// Body is optional (refresh all)
-	if r.ContentLength != 0 {
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	// Body is optional (empty body refreshes all feeds). Read it fully rather
+	// than trusting ContentLength, which is -1 for chunked requests.
+	body, err := io.ReadAll(io.LimitReader(r.Body, refreshRequestMaxBytes))
+	if err != nil {
+		http.Error(w, "Invalid request body", http.StatusBadRequest)
+		return
+	}
+	if len(bytes.TrimSpace(body)) > 0 {
+		if err := json.Unmarshal(body, &req); err != nil {
 			http.Error(w, "Invalid request body", http.StatusBadRequest)
 			return
 		}
@@ -227,6 +238,13 @@ func HandleAdminRefresh(w http.ResponseWriter, r *http.Request) {
 			refreshed++
 			FetchFeedAsync(category.Category, source, fmt.Sprintf("Admin refresh failed for %s", source.Name))
 		}
+	}
+
+	// A filter that matches nothing is a client error, not a silent zero
+	// refresh; checked after the full loop so later categories still count.
+	if refreshed == 0 && (req.Category != "" || req.Source != "") {
+		http.Error(w, "no matching feed", http.StatusNotFound)
+		return
 	}
 
 	writeAdminJSON(w, map[string]interface{}{"status": "refresh triggered", "feeds": refreshed})

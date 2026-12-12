@@ -12,6 +12,9 @@ import (
 
 // ===== Admin feed management (add / edit / remove feed sources) =====
 
+// maxFeedIntervalMinutes is the largest allowed per-source refresh interval.
+const maxFeedIntervalMinutes = 1440
+
 // findCategoryIdx returns the index of the category with the given name, or
 // -1 if none matches. Callers must hold CfgMu (read or write lock).
 func findCategoryIdx(name string) int {
@@ -92,8 +95,8 @@ func HandleAdminFeedSave(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "url must be a valid http(s) URL", http.StatusBadRequest)
 		return
 	}
-	if req.IntervalMinutes != 0 && (req.IntervalMinutes < 1 || req.IntervalMinutes > 1440) {
-		http.Error(w, "intervalMinutes must be 0 (global default) or between 1 and 1440", http.StatusBadRequest)
+	if req.IntervalMinutes != 0 && (req.IntervalMinutes < 1 || req.IntervalMinutes > maxFeedIntervalMinutes) {
+		http.Error(w, fmt.Sprintf("intervalMinutes must be 0 (global default) or between 1 and %d", maxFeedIntervalMinutes), http.StatusBadRequest)
 		return
 	}
 

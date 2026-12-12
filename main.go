@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"dashboard/backend"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -11,6 +12,27 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
+)
+
+const (
+	// Server timeouts: readHeaderTimeout guards slow-header attacks; the
+	// write and idle timeouts bound response writes and keep-alive waits.
+	readHeaderTimeout = 10 * time.Second
+	writeTimeout      = 30 * time.Second
+	idleTimeout       = 120 * time.Second
+	// shutdownTimeout bounds the graceful-shutdown drain.
+	shutdownTimeout = 10 * time.Second
+
+	// Body-size caps per endpoint class.
+	enrollBeginMaxBody = 4096
+	adminMaxBody       = 1024
+	authMaxBody        = 64 * 1024
+	feedbackMaxBody    = 1024 * 10
+
+	// Per-IP request budgets, in requests per minute.
+	dashboardRateLimit = 300
+	adminRateLimit     = 120
+	feedbackRateLimit  = 10
 )
 
 func main() {
@@ -73,6 +95,10 @@ func main() {
 	sigCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 
+	// Background feed fetches derive from the shutdown-aware context too, so
+	// an in-flight fetch is aborted rather than outliving shutdown.
+	backend.SetAppContext(sigCtx)
+
 	// Start background workers
 	ctx, cancel := context.WithCancel(sigCtx)
 	defer cancel()
@@ -116,33 +142,33 @@ func main() {
 	// Liveness probe: no auth, no rate limit.
 	mux.HandleFunc("/api/healthz", backend.HandleHealthz)
 
-	mux.Handle("/api/dashboard", backend.RateLimitMiddleware(http.HandlerFunc(backend.HandleDashboard), 300))
+	mux.Handle("/api/dashboard", backend.RateLimitMiddleware(http.HandlerFunc(backend.HandleDashboard), dashboardRateLimit))
 
 	// Click feedback: session-authenticated only. Unsigned reports are
 	// silently dropped (with a warning log) by FeedbackGate.
 	feedbackHandler := backend.FeedbackGate(
-		backend.MaxBodySizeMiddleware(http.HandlerFunc(backend.HandleClickFeedback), 1024*10),
+		backend.MaxBodySizeMiddleware(http.HandlerFunc(backend.HandleClickFeedback), feedbackMaxBody),
 	)
-	feedbackHandler = backend.RateLimitMiddleware(feedbackHandler, 10)
+	feedbackHandler = backend.RateLimitMiddleware(feedbackHandler, feedbackRateLimit)
 	mux.Handle("/api/feedback", feedbackHandler)
 
 	// Authentication endpoints.
 	// Passkey-login and token-based enrollment are rate-limited per /8 CIDR
 	// inside the handlers.
 	mux.Handle("/api/auth/logout", backend.RequireSession(http.HandlerFunc(backend.HandleAuthLogout)))
-	mux.Handle("/api/auth/enroll/begin", backend.MaxBodySizeMiddleware(http.HandlerFunc(backend.HandleEnrollBegin), 4096))
-	mux.Handle("/api/auth/enroll/finish", backend.MaxBodySizeMiddleware(http.HandlerFunc(backend.HandleEnrollFinish), 64*1024))
+	mux.Handle("/api/auth/enroll/begin", backend.MaxBodySizeMiddleware(http.HandlerFunc(backend.HandleEnrollBegin), enrollBeginMaxBody))
+	mux.Handle("/api/auth/enroll/finish", backend.MaxBodySizeMiddleware(http.HandlerFunc(backend.HandleEnrollFinish), authMaxBody))
 	mux.Handle("/api/auth/session", http.HandlerFunc(backend.HandleAuthSession))
 	mux.Handle("/api/auth/passkey/login/begin", http.HandlerFunc(backend.HandlePasskeyLoginBegin))
-	mux.Handle("/api/auth/passkey/login/finish", backend.MaxBodySizeMiddleware(http.HandlerFunc(backend.HandlePasskeyLoginFinish), 64*1024))
+	mux.Handle("/api/auth/passkey/login/finish", backend.MaxBodySizeMiddleware(http.HandlerFunc(backend.HandlePasskeyLoginFinish), authMaxBody))
 	mux.Handle("/api/auth/passkey/register/begin", backend.RequireSession(http.HandlerFunc(backend.HandlePasskeyRegisterBegin)))
-	mux.Handle("/api/auth/passkey/register/finish", backend.MaxBodySizeMiddleware(http.HandlerFunc(backend.HandlePasskeyRegisterFinish), 64*1024))
+	mux.Handle("/api/auth/passkey/register/finish", backend.MaxBodySizeMiddleware(http.HandlerFunc(backend.HandlePasskeyRegisterFinish), authMaxBody))
 	mux.Handle("/api/auth/passkeys", backend.RequireSession(http.HandlerFunc(backend.HandleAdminPasskeys)))
 	mux.Handle("/api/auth/sessions", backend.RequireSession(http.HandlerFunc(backend.HandleAdminSessions)))
 
 	// Admin API: behind-the-scenes console endpoints, session-gated.
 	adminWrap := func(h http.Handler) http.Handler {
-		return backend.RequireSession(backend.RateLimitMiddleware(backend.MaxBodySizeMiddleware(h, 1024), 120))
+		return backend.RequireSession(backend.RateLimitMiddleware(backend.MaxBodySizeMiddleware(h, adminMaxBody), adminRateLimit))
 	}
 	mux.Handle("/api/admin/status", adminWrap(http.HandlerFunc(backend.HandleAdminStatus)))
 	mux.Handle("/api/admin/refresh", adminWrap(http.HandlerFunc(backend.HandleAdminRefresh)))
@@ -165,12 +191,14 @@ func main() {
 		// Observability wraps the security-headers-wrapped mux so every
 		// response (API, frontend, 404s, errors) is logged and counted.
 		Handler:           backend.ObserveMiddleware(backend.SecurityHeadersMiddleware(mux)),
-		ReadHeaderTimeout: 10 * time.Second,
+		ReadHeaderTimeout: readHeaderTimeout,
+		WriteTimeout:      writeTimeout,
+		IdleTimeout:       idleTimeout,
 	}
 
 	srvErr := make(chan error, 1)
 	go func() {
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			srvErr <- err
 		}
 	}()
@@ -180,7 +208,7 @@ func main() {
 		log.Fatalf("Server error: %v", err)
 	case <-sigCtx.Done():
 		log.Printf("Shutting down...")
-		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer shutdownCancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			log.Fatalf("Shutdown error: %v", err)
