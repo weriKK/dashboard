@@ -23,12 +23,24 @@ func LoadConfig() error {
 		return fmt.Errorf("error parsing config.yaml: %w", err)
 	}
 
+	// Zero means "unset" in a hand-edited or older config.yaml. Apply the
+	// documented defaults before validating: without this a missing ml block
+	// fails startup, and PruneOldEvents(0) would cut the cutoff at now and
+	// delete every click event.
+	if Cfg.ML.RetentionDays == 0 {
+		Cfg.ML.RetentionDays = defaultRetentionDays
+	}
+
 	if err := ValidateConfig(); err != nil {
 		return fmt.Errorf("invalid config.yaml: %w", err)
 	}
 
 	return nil
 }
+
+// defaultRetentionDays matches config.example.yaml; applied by LoadConfig
+// when a config.yaml omits ml.retentionDays.
+const defaultRetentionDays = 90
 
 // ValidateConfig checks the in-memory configuration for values the runtime
 // cannot tolerate, mirroring the admin save-path validation (see

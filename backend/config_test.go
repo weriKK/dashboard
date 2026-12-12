@@ -191,6 +191,28 @@ func TestLoadConfigMalformedYAML(t *testing.T) {
 	}
 }
 
+// TestLoadConfigDefaultsZeroRetention: a config.yaml that omits
+// ml.retentionDays (zero value) must not fail startup; LoadConfig applies
+// the documented default so PruneOldEvents never cuts the cutoff at now.
+func TestLoadConfigDefaultsZeroRetention(t *testing.T) {
+	t.Chdir(t.TempDir())
+	fixture := "server:\n  port: 8080\n  rpOrigins: [\"https://example.com\"]\n" +
+		"refresh:\n  intervalMinutes: 15\n  notModifiedBackoffMultiplier: 2\n  maxIntervalMinutes: 120\n" +
+		"ml:\n  maxItemAgeHours: 72\n  clickWeight: 1\n  tokenDecayPerDay: 0.9\n  dbPath: data/ml.db\n"
+	if err := os.WriteFile("config.yaml", []byte(fixture), 0644); err != nil {
+		t.Fatalf("seed config.yaml: %v", err)
+	}
+	prev := Cfg
+	t.Cleanup(func() { Cfg = prev })
+
+	if err := LoadConfig(); err != nil {
+		t.Fatalf("LoadConfig with omitted retentionDays: %v", err)
+	}
+	if Cfg.ML.RetentionDays != defaultRetentionDays {
+		t.Errorf("RetentionDays = %d, want default %d", Cfg.ML.RetentionDays, defaultRetentionDays)
+	}
+}
+
 // validConfig is a minimal configuration that passes ValidateConfig.
 func validConfig() Config {
 	return Config{
