@@ -125,6 +125,9 @@ func TestHandleDashboard(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-cache" {
+		t.Errorf("Cache-Control = %q, want %q", got, "no-cache")
+	}
 
 	var payload map[string]any
 	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
@@ -196,6 +199,10 @@ func TestHandleFrontendServesShell(t *testing.T) {
 		contentType string
 	}{
 		{"/index.html", "text/html"},
+		{"/styles.css", "text/css"},
+		{"/scripts.js", "application/javascript"},
+		{"/auth.js", "application/javascript"},
+		{"/admin.js", "application/javascript"},
 	}
 	for _, tc := range cases {
 		rec := httptest.NewRecorder()
@@ -218,4 +225,21 @@ func keysOf(m map[string]any) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+// TestHandleClickFeedbackPersistFailure verifies the failure contract: when
+// the event cannot be persisted the endpoint reports 500 instead of claiming
+// the click was recorded (the frontend fires feedback fetches without awaiting,
+// so a wrong 200 would silently lose the signal).
+func TestHandleClickFeedbackPersistFailure(t *testing.T) {
+	openTempStore(t)
+	setCfg(t, Config{ML: MLConfig{ClickWeight: 1.0}})
+
+	// Closing the store makes SaveClickEvent fail on its first query.
+	CloseStore()
+
+	rec := postClickFeedback(t, `{"itemTitle":"Kubernetes release news","itemLink":"http://example.invalid/a","source":"S","category":"C"}`)
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("status = %d, want 500 on persist failure", rec.Code)
+	}
 }

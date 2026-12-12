@@ -54,7 +54,7 @@ func HandleDashboard(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-cache, max-age=60")
+	w.Header().Set("Cache-Control", "no-cache")
 	json.NewEncoder(w).Encode(response)
 }
 
@@ -81,9 +81,11 @@ func HandleClickFeedback(w http.ResponseWriter, r *http.Request) {
 
 	if err := SaveClickEvent(feedback); err != nil {
 		log.Printf("Failed to persist click feedback: %v", err)
-	} else {
-		MetricsClick(true)
+		MetricsClick(false)
+		http.Error(w, "Failed to persist click feedback", http.StatusInternalServerError)
+		return
 	}
+	MetricsClick(true)
 
 	log.Printf("Recorded click feedback: %s", feedback.ItemTitle)
 
@@ -92,14 +94,24 @@ func HandleClickFeedback(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]string{"status": "recorded"})
 }
 
-// HandleFrontend serves the frontend HTML
+// frontendDir is the directory served for the SPA shell and static assets.
 const frontendDir = "./frontend"
+
+// staticAssets maps frontend asset paths to their content types, served
+// from frontendDir. Paths come from this table only, so the file names
+// handed to http.ServeFile are never user-controlled.
+var staticAssets = map[string]string{
+	"/styles.css": "text/css; charset=utf-8",
+	"/scripts.js": "application/javascript; charset=utf-8",
+	"/auth.js":    "application/javascript; charset=utf-8",
+	"/admin.js":   "application/javascript; charset=utf-8",
+}
 
 // HandleFrontend serves the SPA and static assets (HTML/CSS/JS)
 func HandleFrontend(w http.ResponseWriter, r *http.Request) {
-	// Serve the main page at root and at /index.html (the service worker
-	// precaches both paths, so both must resolve). http.ServeFile would
-	// 301-redirect /index.html to ./, so the bytes are written directly.
+	// Serve the main page at root and at /index.html directly, so neither
+	// path redirects. http.ServeFile would 301-redirect /index.html to ./,
+	// so the bytes are written directly.
 	if r.URL.Path == "/" || r.URL.Path == "/index.html" {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		data, err := os.ReadFile(filepath.Join(frontendDir, "index.html"))
@@ -111,29 +123,30 @@ func HandleFrontend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if r.URL.Path == "/styles.css" {
-		w.Header().Set("Content-Type", "text/css; charset=utf-8")
-		http.ServeFile(w, r, filepath.Join(frontendDir, "styles.css"))
-		return
-	}
-
-	if r.URL.Path == "/scripts.js" {
-		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-		http.ServeFile(w, r, filepath.Join(frontendDir, "scripts.js"))
-		return
-	}
-
-	if r.URL.Path == "/auth.js" {
-		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-		http.ServeFile(w, r, filepath.Join(frontendDir, "auth.js"))
-		return
-	}
-
-	if r.URL.Path == "/admin.js" {
-		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-		http.ServeFile(w, r, filepath.Join(frontendDir, "admin.js"))
+	if contentType, ok := staticAssets[r.URL.Path]; ok {
+		w.Header().Set("Content-Type", contentType)
+		http.ServeFile(w, r, filepath.Join(frontendDir, r.URL.Path[1:]))
 		return
 	}
 
 	http.NotFound(w, r)
+}
+
+// ============================================================================
+// Click feedback gate
+// ============================================================================
+
+// FeedbackGate allows click reports only from authenticated sessions.
+// Unsigned reports are silently accepted (200) but not persisted, with a
+// warning log so probing is visible.
+func FeedbackGate(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if sessionFromRequest(r) == nil {
+			log.Printf("WARNING: unsigned click report ignored from %s", GetClientIP(r))
+			MetricsClick(false)
+			writeAuthJSON(w, http.StatusOK, map[string]string{"status": "ignored"})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
