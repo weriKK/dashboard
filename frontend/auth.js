@@ -27,7 +27,7 @@
   // Settings panel
   const settingsGear = document.getElementById('settingsGear');
   const settingsPanel = document.getElementById('settingsPanel');
-  const settingsClose = document.getElementById('settingsClose');
+  const settingsClose = document.getElementById('closeBtnSettings');
   const settingsStatus = document.getElementById('settingsStatus');
   D.settingsPanel = settingsPanel;
 
@@ -45,14 +45,12 @@
     const authLoggedOut = document.getElementById('authLoggedOut');
     const authLoggedIn = document.getElementById('authLoggedIn');
     const passkeyLoginBtn = document.getElementById('passkeyLoginBtn');
-    const authStatus = document.getElementById('authStatus');
 
+    // State is conveyed by the two blocks and the passkey button's hidden
+    // flag; there is no separate status element in the markup.
     authLoggedOut.hidden = authState.authenticated;
     authLoggedIn.hidden = !authState.authenticated;
     passkeyLoginBtn.hidden = !authState.hasPasskeys;
-    authStatus.textContent = authState.authenticated
-      ? 'Signed in'
-      : (authState.hasPasskeys ? 'Signed out (passkeys available)' : 'Signed out');
 
     // Keep the open admin console in sync with the session (hook registered
     // by admin.js; no direct reference to admin.js internals here).
