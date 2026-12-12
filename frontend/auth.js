@@ -31,13 +31,16 @@
   const settingsStatus = document.getElementById('settingsStatus');
   D.settingsPanel = settingsPanel;
 
+  // Visibility is class-driven: styles.css keeps #settingsPanel at
+  // display:none and shows it via .visible (the hidden attribute is
+  // overridden by the author display rule).
   settingsGear.addEventListener('click', () => {
-    settingsPanel.hidden = !settingsPanel.hidden;
-    if (!settingsPanel.hidden) refreshAuthState();
+    settingsPanel.classList.toggle('visible');
+    if (settingsPanel.classList.contains('visible')) refreshAuthState();
   });
 
   settingsClose.addEventListener('click', () => {
-    settingsPanel.hidden = true;
+    settingsPanel.classList.remove('visible');
   });
 
   // Render auth UI
