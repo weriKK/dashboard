@@ -36,7 +36,12 @@
   // overridden by the author display rule).
   settingsGear.addEventListener('click', () => {
     settingsPanel.classList.toggle('visible');
-    if (settingsPanel.classList.contains('visible')) refreshAuthState();
+    if (settingsPanel.classList.contains('visible')) {
+      refreshAuthState();
+      if (!authState.authenticated && authState.hasPasskeys) {
+        document.getElementById('passkeyLoginBtn').focus();
+      }
+    }
   });
 
   settingsClose.addEventListener('click', () => {
@@ -134,17 +139,21 @@
   D.toPublicKeyOptions = toPublicKeyOptions;
 
   function credentialToJSON(cred) {
-    return {
-      id: bufferToB64url(cred.id),
+    const resp = cred.response;
+    const out = {
+      id: cred.id,
       rawId: bufferToB64url(cred.rawId),
       type: cred.type,
-      response: {
-        clientDataJSON: bufferToB64url(cred.response.clientDataJSON),
-        attestationObject: bufferToB64url(cred.response.attestationObject),
-        authenticatorData: bufferToB64url(cred.response.authenticatorData),
-        userHandle: cred.response.userHandle ? bufferToB64url(cred.response.userHandle) : undefined,
-      },
+      clientExtensionResults: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {},
+      response: {},
     };
+    if (cred.authenticatorAttachment) out.authenticatorAttachment = cred.authenticatorAttachment;
+    if (resp.clientDataJSON) out.response.clientDataJSON = bufferToB64url(resp.clientDataJSON);
+    if (resp.attestationObject) out.response.attestationObject = bufferToB64url(resp.attestationObject);
+    if (resp.authenticatorData) out.response.authenticatorData = bufferToB64url(resp.authenticatorData);
+    if (resp.signature) out.response.signature = bufferToB64url(resp.signature);
+    if (resp.userHandle) out.response.userHandle = bufferToB64url(resp.userHandle);
+    return out;
   }
   D.credentialToJSON = credentialToJSON;
 
@@ -152,20 +161,22 @@
   async function passkeyLogin() {
     setSettingsStatus('Signing in...', 'ok');
     try {
-      const optsResp = await fetch(`${API_BASE}/api/auth/passkey/login/options`, {
-        method: 'POST',
-        credentials: 'include',
-      });
-      const opts = await optsResp.json();
-      const cred = await navigator.credentials.get({
-        publicKey: toPublicKeyOptions(opts.publicKey),
-      });
-      const body = credentialToJSON(cred);
-      const verifyResp = await fetch(`${API_BASE}/api/auth/passkey/login`, {
+      const beginResp = await fetch(`${API_BASE}/api/auth/passkey/login/begin`, {
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
+        body: '{}',
+      });
+      if (!beginResp.ok) throw new Error('Passkey login not available');
+      const begin = await beginResp.json();
+      const cred = await navigator.credentials.get({
+        publicKey: toPublicKeyOptions(begin.publicKey),
+      });
+      const verifyResp = await fetch(`${API_BASE}/api/auth/passkey/login/finish`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ challengeId: begin.challengeId, credential: credentialToJSON(cred) }),
       });
       if (!verifyResp.ok) throw new Error('Verification failed');
       await refreshAuthState();
@@ -176,6 +187,42 @@
   }
 
   document.getElementById('passkeyLoginBtn').addEventListener('click', passkeyLogin);
+
+  // Passkey enrollment authorized by a one-time enrollment token.
+  document.getElementById('enrollTokenBtn').addEventListener('click', async () => {
+    const token = document.getElementById('enrollTokenInput').value.trim();
+    if (!token) { setSettingsStatus('Paste the enrollment token first', 'error'); return; }
+    try {
+      const beginResp = await fetch(`${API_BASE}/api/auth/enroll/begin`, {
+        method: 'POST', credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token }),
+      });
+      if (beginResp.status === 429) { setSettingsStatus('Too many attempts — wait a minute', 'error'); return; }
+      if (!beginResp.ok) { setSettingsStatus('Invalid or expired token', 'error'); return; }
+      const begin = await beginResp.json();
+      const cred = await navigator.credentials.create({ publicKey: toPublicKeyOptions(begin.publicKey) });
+      const finishResp = await fetch(`${API_BASE}/api/auth/enroll/finish`, {
+        method: 'POST', credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token, challengeId: begin.challengeId, credential: credentialToJSON(cred) }),
+      });
+      if (!finishResp.ok) { setSettingsStatus('Enrollment rejected — token may be used up', 'error'); return; }
+      document.getElementById('enrollTokenInput').value = '';
+      await refreshAuthState();
+      setSettingsStatus('✓ Passkey enrolled — signed in', 'ok');
+    } catch (e) {
+      setSettingsStatus('Enrollment failed: ' + e.message, 'error');
+    }
+  });
+
+  // Close panel/overlay on Escape.
+  document.addEventListener('keydown', (e) => {
+    if (e.code !== 'Escape') return;
+    const overlay = document.getElementById('adminOverlay');
+    if (overlay && !overlay.hidden) { overlay.hidden = true; return; }
+    if (settingsPanel.classList.contains('visible')) settingsPanel.classList.remove('visible');
+  });
 
   // Initial auth state load
   refreshAuthState();
