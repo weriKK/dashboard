@@ -556,9 +556,11 @@
         } catch (err) {
           adminFeedFormState = formState; // keep the form open with user input
           renderAdmin();
-          if (feedForm) {
+          // renderAdmin() replaced the form node, so restore input into the live one.
+          const liveForm = document.getElementById('adminFeedFormEl');
+          if (liveForm) {
             for (const [key, value] of Object.entries(payload)) {
-              const input = feedForm.querySelector(`[name=${key}]`);
+              const input = liveForm.querySelector(`[name=${key}]`);
               if (input) input.value = (key === 'intervalMinutes' && !value) ? '' : value;
             }
           }
