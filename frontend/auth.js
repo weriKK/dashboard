@@ -147,8 +147,7 @@
 
   // Passkey login
   async function passkeyLogin() {
-    const authStatus = document.getElementById('authStatus');
-    authStatus.textContent = 'Signing in...';
+    setSettingsStatus('Signing in...', 'ok');
     try {
       const optsResp = await fetch(`${API_BASE}/api/auth/passkey/login/options`, {
         method: 'POST',
@@ -169,7 +168,6 @@
       await refreshAuthState();
       setSettingsStatus('Signed in with passkey', 'ok');
     } catch (e) {
-      authStatus.textContent = 'Sign-in failed: ' + e.message;
       setSettingsStatus('Sign-in failed: ' + e.message, 'error');
     }
   }
