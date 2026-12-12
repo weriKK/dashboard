@@ -1,6 +1,15 @@
 all: build
 
-build:
+test:
+	go test ./...
+
+vet:
+	go vet ./...
+
+fmt:
+	gofmt -w .
+
+build: test
 	docker build -t dashboard-backend-img .
 
 run: build

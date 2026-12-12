@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+set -euo pipefail
 
 # Function to validate build number (positive integer)
 validate_build_number() {
@@ -11,7 +12,7 @@ validate_build_number() {
 }
 
 # Check if build number is provided
-if [ -z "$1" ]; then
+if [ -z "${1:-}" ]; then
   echo "Error: Missing build number"
   echo "Usage: ./deploy.sh <build_number>"
   echo "Example: ./deploy.sh 1"
@@ -27,6 +28,7 @@ fi
 BUILD_NUMBER=$1
 IMAGE_NAME="kovadocker/dashboard-backend"
 CONTAINER_NAME="dashboard-backend"
+HEALTH_URL="http://127.0.0.1:8080/api/healthz"
 
 # Validate input
 if ! validate_build_number "$BUILD_NUMBER"; then
@@ -40,7 +42,7 @@ echo "Dashboard version: $DASHBOARD_VERSION"
 
 # Pull new image
 echo "Pulling new image..."
-if ! docker pull $IMAGE_NAME:$BUILD_NUMBER; then
+if ! docker pull "$IMAGE_NAME:$BUILD_NUMBER"; then
     echo "Error: Failed to pull new image"
     exit 1
 fi
@@ -53,7 +55,7 @@ if [ ! -d "$DATA_DIR" ]; then
 fi
 
 # Create or replace the container using docker compose
-docker compose -f - up -d <<EOF
+if ! docker compose -f - up -d <<EOF
 services:
   $CONTAINER_NAME:
     image: $IMAGE_NAME:$BUILD_NUMBER
@@ -75,19 +77,29 @@ networks:
   mynet:
     driver: bridge
 EOF
-
-if [ $? -ne 0 ]; then
+then
   echo "Error: Docker Compose failed"
   exit 1
 fi
 
-# Verify the container is running
-if ! docker ps | grep -q "$CONTAINER_NAME"; then
+# Verify the container is running (exact name match — a substring grep would
+# accept any container whose name contains this one)
+if ! docker ps --format '{{.Names}}' | grep -qx "$CONTAINER_NAME"; then
     echo "Error: Container failed to start"
     echo "Checking container logs:"
     docker logs "$CONTAINER_NAME"
     exit 1
 fi
 
-echo "Deployment complete!" 
+# Post-deploy smoke test: the health endpoint must answer before the deploy
+# counts as good. curl retries connection-refused/5xx while the app starts.
+echo "Smoke testing $HEALTH_URL ..."
+if ! curl -fsS --retry 5 --retry-delay 2 --retry-connrefused "$HEALTH_URL"; then
+    echo "Error: smoke test failed — $HEALTH_URL did not answer"
+    echo "Checking container logs:"
+    docker logs "$CONTAINER_NAME"
+    exit 1
+fi
+
+echo "Deployment complete!"
 

@@ -1,5 +1,27 @@
 # My Personal Browser Home Page
 
+## What / Who / In-Out
+
+**What.** A personal browser home page: one dashboard that aggregates the
+news sites I care about (gaming, tech, dev) and ranks them by my reading
+history instead of showing a fixed, chronological list.
+
+**Who.** One user — me — plus the CI/ops pipeline that builds, publishes,
+and deploys it. Access is passkey-only (WebAuthn); there are no other
+accounts and no guest mode.
+
+**In → Out.**
+- **Inputs:** `config.yaml` (feed sources, refresh interval, WebAuthn
+  origins), the RSS feeds fetched on a timer, and click feedback posted
+  from the dashboard.
+- **Transformation:** feeds are cached and scored by token weights derived
+  from clicks (with hourly decay and age-based pruning); state lives in
+  SQLite under `data/`.
+- **Outputs:** the dashboard page and JSON API (`/api/dashboard`,
+  `/api/feedback`, admin endpoints) served by the `dashboard-backend`
+  container on port 8080; `config.yaml` is rewritten when feeds are edited
+  in the admin console.
+
 ## Operations
 
 ### Authentication
@@ -46,9 +68,17 @@ host:
    mounting `config.yaml` (read-write — the admin console saves feeds) and
    `data/`, with `DASHBOARD_VERSION=v<build_number>` set for the on-page
    version badge.
+5. Smoke-tests `http://127.0.0.1:8080/api/healthz` and fails the deploy if
+   the health endpoint does not answer.
 
-Local development uses the `Makefile`: `make` / `make build` builds the image,
-`make run` runs it detached on port 8080.
+The CI workflow pipes this script over ssh (`bash -s <build_number>`), so the
+working directory on the host is the deploy user's **login directory**, not
+the repository directory. `config.yaml` and `data/` must therefore live in
+that directory for both manual runs and workflow deploys.
+
+Local development uses the `Makefile`: `make` / `make build` runs the test
+suite and builds the image, `make test` / `make vet` / `make fmt` run the
+Go checks directly, and `make run` runs the container detached on port 8080.
 
 ### Backups
 
